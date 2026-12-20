@@ -14,7 +14,7 @@ long long now_ms(void)
 }
 
 /* From bridge/shell/keyboard.c: keysym -> Android keycode, unicode from the keysym. */
-static int32_t keysym_to_android(xkb_keysym_t sym, int32_t *uni)
+int32_t x11_keysym_to_android(uint32_t sym, int32_t *uni)
 {
     uint32_t ch = xkb_keysym_to_utf32(sym);
     *uni = (int32_t)ch;
@@ -68,17 +68,30 @@ static uint16_t last_state;           /* the modifiers of the last input event: 
 int inject_meta;                      /* test input (testinput.c): modifiers to hold for one mapped key */
 uint32_t kb_android_meta(void) { return meta(last_state) | (uint32_t)inject_meta; }
 
+/* A key press or release by evdev code (X keycodes are evdev + 8): the key mapping, then
+ * the desktop's input method (ibus: a consumed key's text comes back as IME signals, and
+ * the release of a consumed key is swallowed with it), then the app. Test input enters
+ * here too (testinput.c TEST_KEY). */
+void x11_key(struct window *w, uint32_t evdev, uint16_t state, int down)
+{
+    last_state = state;
+    if (keymap_key(w, (int)evdev, down)) return;  /* a mapped key is a finger, not a key (keymap.c) */
+    xcb_keycode_t kc = (xcb_keycode_t)(evdev + 8);
+    xcb_keysym_t sym = xcb_key_symbols_get_keysym(symbols, kc, 0);
+    static int ibus_eaten;
+    if (!down && ibus_eaten == (int)kc) { ibus_eaten = 0; return; }
+    if (down && ibus_key(w, kc, state, sym)) { ibus_eaten = (int)kc; return; }
+    int32_t uni = 0;
+    int32_t code = x11_keysym_to_android(sym, &uni);
+    int32_t v[5] = { W_ID(w), down ? 0 : 1, code, uni, (int32_t)meta(state) };
+    send_msg(W_TARGET(w), MSG_KEY, v, 5);
+    if (debug_input) fprintf(stderr, "[x11-shell] key %u -> %d '%c' %s\n", kc, code, uni ? (char)uni : '?', down ? "down" : "up");
+    last_input_serial++;
+}
+
 static void key_event(struct window *w, xcb_key_press_event_t *e, int down)
 {
-    last_state = e->state;
-    if (keymap_key(w, (int)e->detail - 8, down)) return;  /* a mapped key is a finger, not a key (keymap.c); X keycodes are evdev + 8 */
-    xcb_keysym_t sym = xcb_key_symbols_get_keysym(symbols, e->detail, 0);
-    int32_t uni = 0;
-    int32_t code = keysym_to_android(sym, &uni);
-    int32_t v[5] = { W_ID(w), down ? 0 : 1, code, uni, (int32_t)meta(e->state) };
-    send_msg(W_TARGET(w), MSG_KEY, v, 5);
-    if (debug_input) fprintf(stderr, "[x11-shell] key %u -> %d '%c' %s\n", e->detail, code, uni ? (char)uni : '?', down ? "down" : "up");
-    last_input_serial++;
+    x11_key(w, (uint32_t)e->detail - 8, e->state, down);
 }
 
 /* EWMH _NET_WM_MOVERESIZE: the window manager moves or resizes the window (edges, Alt+drag). */

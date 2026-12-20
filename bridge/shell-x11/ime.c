@@ -11,6 +11,14 @@
 
 static GMainContext *ctx;
 static GDBusConnection *conn;
+
+/* The GMainContext of the shell's D-Bus work (Maliit here, ibus.c too), run by the main loop's
+ * ime_pollfds/ime_dispatch. Created on first use, also when only ibus is present. */
+void *ime_context(void)
+{
+    if (!ctx) { ctx = g_main_context_new(); g_main_context_acquire(ctx); }
+    return ctx;
+}
 static int tried;
 static struct window *mwin;
 static GPollFD gfds[MALIIT_FDS];
@@ -171,8 +179,7 @@ static int connect_server(void)
     }
     GVariant *v;
     g_variant_get(r, "(v)", &v);
-    ctx = g_main_context_new();
-    g_main_context_acquire(ctx);
+    ctx = ime_context();  /* the shared context */
     g_main_context_push_thread_default(ctx);
     conn = g_dbus_connection_new_for_address_sync(g_variant_get_string(v, NULL), G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT, NULL, NULL, &err);
     GDBusNodeInfo *node = conn ? g_dbus_node_info_new_for_xml(introspection, NULL) : NULL;
@@ -228,6 +235,13 @@ static void send_field_state(struct window *w, gboolean focus_changed)
 /* enable 1: a field took focus, 2: show again, 4: hide (field keeps focus), 0: no field */
 void text_input_enable(struct window *w, int enable)
 {
+    /* ibus first when it runs: the desktop's input method (Maliit is the fallback for compositors
+     * without one, as on Lipstick) */
+    if (ibus_available()) {
+        if (enable == 0 || enable == 1) { w->text_input_enabled = enable; w->ime_hidden = 0; }
+        ibus_enable(w, enable);
+        return;
+    }
     if ((!enable || enable == 4) && mwin != w) return;
     if (!conn && (tried++ || !connect_server())) return;
     if (enable == 1 || mwin != w) { g_free(surround); surround = NULL; cursor = anchor = 0; }
@@ -257,6 +271,7 @@ void text_input_enable(struct window *w, int enable)
 /* The field's text around the cursor; the app sends {id, 3, cursor, anchor} plus utf8. */
 void text_input_surrounding(struct window *w, int cur, int anc, const char *text, size_t len)
 {
+    if (ibus_available()) { ibus_surrounding(w, cur, anc, text, len); return; }
     if (w != mwin || !conn) return;
     g_free(surround);
     surround = g_utf8_make_valid(text, (gssize)len);

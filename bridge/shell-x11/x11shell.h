@@ -129,6 +129,7 @@ struct window {
     int nav_hidden, nav_h, nav_layer;
     int input_type, ime_options;
     int text_input_enabled;
+    int ime_hidden;            /* hideSoftInputFromWindow: the keyboard goes, the field keeps focus */
     int ime_px;                /* app pixels the on-screen keyboard covers (CONFIGURE's keyboard field) */
     int dark;
     int filter, neural, fast, sharpl, framegen, fg_said;
@@ -280,6 +281,7 @@ void framecb_fire(void);              /* run the callbacks that are due */
 
 void input_init(void);
 void input_events(xcb_generic_event_t *ev);
+void x11_key(struct window *w, uint32_t evdev, uint16_t state, int down);   /* the key path, by evdev code */
 void xi2_init(void);
 int xi2_event(uint8_t type);
 void xi2_events(xcb_generic_event_t *ev, uint8_t type);
@@ -321,9 +323,16 @@ void gamepad_dispatch(struct pollfd *p);
 int keymap_key(struct window *w, int code, int down);                 /* key mapping: stubbed on X11 for now */
 int keymap_abs(struct window *w, int code, int value, int fd);
 
+void *ime_context(void);   /* ime.c: the shared GMainContext of the D-Bus IME frontends (a GMainContext *) */
 void text_input_enable(struct window *w, int enable);
 void text_input_surrounding(struct window *w, int cursor, int anchor, const char *text, size_t len);
 void maliit_surrounding(struct window *w, int cursor, int anchor, const char *text, size_t len);
+/* ibus.c: the ibus input method (used instead of Maliit when ibus runs on the session bus) */
+int ibus_available(void);
+void ibus_enable(struct window *w, int enable);
+void ibus_surrounding(struct window *w, int cursor, int anchor, const char *text, size_t len);
+int ibus_key(struct window *w, uint32_t keycode, uint16_t state, uint32_t keysym);
+int32_t x11_keysym_to_android(uint32_t sym, int32_t *uni);
 int ime_pollfds(struct pollfd *p);
 void ime_dispatch(struct pollfd *p);
 void text_input_send(struct window *w, int before, int after, const char *commit, const char *preedit);
