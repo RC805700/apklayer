@@ -67,7 +67,7 @@ enum { TEST_FOCUS, TEST_KEY, TEST_POINTER, TEST_TOUCH, TEST_TEXT, TEST_RESIZE, T
 #define DBUF_MAX 8
 #define CLIPBOARD_FDS 2         /* one selection pipe pair */
 #define IME_FDS 4               /* the Maliit D-Bus main context */
-#define GAMEPAD_FDS 1
+#define GAMEPAD_FDS 9           /* the inotify watch and up to eight pads (bridge/shell/gamepad.c) */
 
 struct client {
     int fd, pid;
@@ -235,6 +235,8 @@ void gamepad_client_hello(struct client *c);
 void gamepad_rumble(const int32_t *v, uint32_t len);
 void gamepad_pollfds(struct pollfd *p);
 void gamepad_dispatch(struct pollfd *p);
+int keymap_key(struct window *w, int code, int down);                 /* key mapping: stubbed on X11 for now */
+int keymap_abs(struct window *w, int code, int value, int fd);
 
 void text_input_enable(struct window *w, int enable);
 void text_input_surrounding(struct window *w, int cursor, int anchor, const char *text, size_t len);

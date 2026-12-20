@@ -24,7 +24,7 @@ if x11_deps[0].found() and x11_deps[1].found() and x11_deps[2].found() and x11_d
   endif
   executable('apklayer-shell-x11',
     ['main.c', 'window.c', 'present.c', 'input.c', 'xi2.c', 'ime.c', 'vsync.c', 'clipboard.c', 'cursor.c',
-     'testinput.c', 'stubs.c', '../shell/client.c'],
+     'testinput.c', 'stubs.c', '../shell/client.c', '../shell/gamepad.c'],
     include_directories: include_directories('.', '../shell'),
     dependencies: x11_deps,
     c_args: x11_args,

@@ -3,7 +3,11 @@
  * app), MSG_PAD_EVENT with its evdev events (the focused window's app). The host maps them to Android's InputDevice, KeyEvents and
  * MotionEvents with the .kl key layouts (HostGamepad.java), as Android's InputReader does. Rumble (FF_RUMBLE) comes back as MSG_PAD_RUMBLE.
  * A node the user cannot read (no `input` group, no udev uaccess) is skipped, and tried again when its permissions change. */
+#ifdef APKLAYER_SHELL_X11
+#include "x11shell.h"
+#else
 #include "shell.h"
+#endif
 #include <dirent.h>
 #include <linux/input.h>
 #include <sys/inotify.h>
