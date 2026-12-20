@@ -12,6 +12,9 @@
 
 #define DRM_FORMAT_XRGB8888 0x34325258u
 #define DRM_FORMAT_ARGB8888 0x34325241u
+#define DRM_FORMAT_XBGR8888 0x34324258u
+#define DRM_FORMAT_ABGR8888 0x34324241u
+#define DRM_FORMAT_RGB565   0x36314752u
 
 /* One Present request in flight: the app buffer it showed (released to the app when the
  * compositor is done), or the render filter's output slot (slot >= 0, released to the pass),
@@ -179,6 +182,56 @@ void window_dmabuf_frame(struct window *w, const int32_t *m, const int *fds, int
     if (w->dbufs[buf].valid) {
         int32_t damage[4] = { m[16], m[17], m[18], m[19] };
         sharpen_win_import(w, buf, m, fds, nfds);   /* dups what the filter keeps */
+        window_dmabuf_show(w, buf, damage);
+    } else if (nfds > 0) {
+        send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, buf }, 2);
+    }
+}
+
+/* Android's HAL_PIXEL_FORMAT_* as the DRM fourcc of the same memory: Android names the
+ * channels in memory order (RGBA_8888 is R,G,B,A bytes), DRM names them by the
+ * little-endian word (ABGR8888). */
+static uint32_t fourcc_from_android(int32_t format)
+{
+    switch (format) {
+    case 1: return DRM_FORMAT_ABGR8888;   /* RGBA_8888 */
+    case 2: return DRM_FORMAT_XBGR8888;   /* RGBX_8888 */
+    case 4: return DRM_FORMAT_RGB565;     /* RGB_565 */
+    case 5: return DRM_FORMAT_ARGB8888;   /* BGRA_8888 */
+    default: return 0;                   /* YUV and the like: their planes' layout is in the handle's private ints */
+    }
+}
+
+/* A device gralloc buffer (Halium) as the dmabuf descriptor the import takes: the handle's
+ * fds plus the frame's metadata, no android_wlegl needed. m is GRALLOC_FRAME (shell.h): id,
+ * buf, w, h, stride in pixels, android format, usage, num_fds, num_ints, damage x,y,w,h,
+ * ints[]; fds are the handle's (the caller closes them after this returns, so anything
+ * kept - the pixmap's fd is duped by import_dri3 - is duped here). */
+void window_gralloc_frame(struct window *w, const int32_t *m, uint32_t len, const int *fds, int nfds)
+{
+    (void)len;
+    int buf = m[1];
+    if (buf < 0 || buf >= DBUF_MAX) return;
+    int32_t d[20] = { 0 };
+    uint32_t fourcc = fourcc_from_android(m[5]);
+    int bpp = fourcc == DRM_FORMAT_RGB565 ? 2 : 4;
+    int have = nfds > 0 && fourcc && m[2] > 0 && m[3] > 0 && m[4] > 0 && m[4] < 65536;
+    if (have) {
+        d[1] = buf; d[2] = (int32_t)fourcc; d[3] = m[2]; d[4] = m[3]; d[5] = 1;
+        d[8] = m[4] * bpp;   /* gralloc strides in pixels, dmabuf ones in bytes */
+        xcb_pixmap_t p = have_dri3 ? import_dri3(w, d, fds, nfds) : 0;
+        if (!p) p = copy_dmabuf(w, d, fds, nfds);
+        if (getenv("APKLAYER_DEBUG_INPUT"))
+            fprintf(stderr, "[x11-shell] gralloc %d: %dx%d stride %d format %d -> pixmap %u\n",
+                    buf, m[2], m[3], m[4], m[5], p);
+        if (w->dbufs[buf].pixmap) { sharpen_win_forget(w, buf); xcb_free_pixmap(xc, w->dbufs[buf].pixmap); }
+        w->dbufs[buf].pixmap = p;
+        w->dbufs[buf].valid = p != 0;
+        if (p && (m[2] != w->w || m[3] != w->h)) { w->w = m[2]; w->h = m[3]; }
+    }
+    if (w->dbufs[buf].valid) {
+        int32_t damage[4] = { m[9], m[10], m[11], m[12] };
+        if (have) sharpen_win_import(w, buf, d, fds, nfds);   /* dups what the filter keeps */
         window_dmabuf_show(w, buf, damage);
     } else if (nfds > 0) {
         send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, buf }, 2);

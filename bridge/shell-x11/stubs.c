@@ -2,9 +2,6 @@
  * present means the app never waits for an answer the shell cannot give. */
 #include "x11shell.h"
 
-/* Halium's android_wlegl gralloc handles have no X11 path (desktops use dmabuf). */
-void window_gralloc_frame(struct window *w, const int32_t *m, uint32_t len, const int *fds, int nfds)
-{ (void)w; (void)m; (void)len; (void)fds; (void)nfds; }
 void window_gamemode(int on)
 {
     for (int i = 0; i < MAX_WINDOWS; i++)

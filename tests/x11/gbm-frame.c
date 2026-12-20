@@ -17,7 +17,7 @@
 #include <unistd.h>
 #include <gbm.h>
 
-enum { MSG_HELLO = 1, MSG_WINDOW_CREATE = 2, MSG_WINDOW_DESTROY = 4, MSG_DMABUF_FRAME = 8, MSG_WINDOW_MODE = 15, MSG_DMABUF_RELEASE = 114 };
+enum { MSG_HELLO = 1, MSG_WINDOW_CREATE = 2, MSG_WINDOW_DESTROY = 4, MSG_DMABUF_FRAME = 8, MSG_GRALLOC_FRAME = 14, MSG_WINDOW_MODE = 15, MSG_DMABUF_RELEASE = 114 };
 
 static int sock;
 static void send_msg(int type, const int32_t *v, int n)
@@ -80,6 +80,7 @@ int main(int argc, char **argv)
 {
     int filter = argc > 1 && !strcmp(argv[1], "filter");
     int framegen = argc > 1 && !strcmp(argv[1], "framegen");
+    int gralloc = argc > 1 && !strcmp(argv[1], "gralloc");   /* GRALLOC_FRAME: a native handle over the same dmabuf */
     const char *rt = getenv("XDG_RUNTIME_DIR");
     if (!rt) { fprintf(stderr, "XDG_RUNTIME_DIR not set\n"); return 1; }
     sock = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -92,7 +93,7 @@ int main(int argc, char **argv)
     if (drm < 0) { fprintf(stderr, "no render node: %s\n", strerror(errno)); return 1; }
     struct gbm_device *dev = gbm_create_device(drm);
     const int BW = 200, BH = 150;
-    struct gbm_bo *bo = gbm_bo_create(dev, BW, BH, GBM_FORMAT_XRGB8888, GBM_BO_USE_LINEAR | GBM_BO_USE_RENDERING);
+    struct gbm_bo *bo = gbm_bo_create(dev, BW, BH, gralloc ? GBM_FORMAT_ARGB8888 : GBM_FORMAT_XRGB8888, GBM_BO_USE_LINEAR | GBM_BO_USE_RENDERING);
     if (!bo) { fprintf(stderr, "no gbm bo\n"); return 1; }
     uint32_t stride = 0;
     void *map_data = NULL;
@@ -120,12 +121,31 @@ int main(int argc, char **argv)
      * so the later ones go through it (and frame generation draws ahead between them) */
     int rounds = filter || framegen ? 30 : 4;
     for (int round = 0; round < rounds; round++) {
-        int32_t m[21] = { 0 };
-        m[0] = 1; m[1] = 0; m[2] = 0x34325258; m[3] = BW; m[4] = BH; m[5] = 1;
-        m[6] = (int32_t)(mod & 0xffffffff); m[7] = (int32_t)(mod >> 32);
-        m[8] = (int32_t)stride; m[12] = (int32_t)offset;
-        m[16] = 0; m[17] = 0; m[18] = BW; m[19] = BH; m[20] = flags;
-        if (send_frame(MSG_DMABUF_FRAME, m, 21, fd) < 0) { fprintf(stderr, "frame send failed\n"); return 1; }
+        if (gralloc) {
+            /* GRALLOC_FRAME (shell.h): a native handle's metadata and fds, sent once, then
+             * the buffer shown again. The fd is the same GBM dmabuf. */
+            int first = round == 0;
+            int32_t g[13 + 8] = { 0 };
+            g[0] = 1; g[1] = 0; g[2] = BW; g[3] = BH; g[4] = (int32_t)(stride / 4);  /* stride in pixels */
+            g[5] = 5;        /* HAL_PIXEL_FORMAT_BGRA_8888: GBM ARGB8888's bytes are B,G,R,A */
+            g[6] = 0x2b00;   /* usage: SW/HW read, HW render, compositor */
+            g[7] = first ? 1 : 0;
+            g[8] = first ? 8 : 0;
+            g[9] = 0; g[10] = 0; g[11] = BW; g[12] = BH;
+            if (first) {
+                /* the handle's ints as the shell sees them: version, numFds, numInts, private */
+                g[13] = 12; g[14] = 1; g[15] = 8;
+                g[16] = (int32_t)(stride / 4); g[17] = BW; g[18] = BH; g[19] = 5; g[20] = 0x2b00;
+            }
+            if (send_frame(MSG_GRALLOC_FRAME, g, 13 + g[8], first ? fd : -1) < 0) { fprintf(stderr, "gralloc frame send failed\n"); return 1; }
+        } else {
+            int32_t m[21] = { 0 };
+            m[0] = 1; m[1] = 0; m[2] = 0x34325258; m[3] = BW; m[4] = BH; m[5] = 1;
+            m[6] = (int32_t)(mod & 0xffffffff); m[7] = (int32_t)(mod >> 32);
+            m[8] = (int32_t)stride; m[12] = (int32_t)offset;
+            m[16] = 0; m[17] = 0; m[18] = BW; m[19] = BH; m[20] = flags;
+            if (send_frame(MSG_DMABUF_FRAME, m, 21, fd) < 0) { fprintf(stderr, "frame send failed\n"); return 1; }
+        }
         usleep(60000);
     }
     /* what the shell answered: releases, and the filter's own slot presents */
