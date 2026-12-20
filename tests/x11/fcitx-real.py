@@ -134,9 +134,12 @@ try:
         stop("no CONFIGURE")
     send(6, struct.pack("<4i", 1, 1, 1, 0))   # a focused text field
     time.sleep(0.3)
-    # now that the shell's input context exists, put anthy in the group and select it
-    fcitx_call("/controller", CTRL, "SetInputMethodGroupInfo",
-               GLib.Variant("(ssa(ss))", ("Default", "us", [("keyboard-us", ""), ("anthy", "")])))
+    # now that the shell's input context exists, put anthy in the current group and select it
+    group = fcitx_call("/controller", CTRL, "CurrentInputMethodGroup", None, GLib.VariantType("(s)")).unpack()[0]
+    layout, items = fcitx_call("/controller", CTRL, "InputMethodGroupInfo", GLib.Variant("(s)", (group,)),
+                               GLib.VariantType("(sa(ss))")).unpack()
+    items = [i for i in items if i[0] != "anthy"] + [("anthy", "")]
+    fcitx_call("/controller", CTRL, "SetInputMethodGroupInfo", GLib.Variant("(ssa(ss))", (group, layout, items)))
     pump(0.3)
     fcitx_call("/controller", CTRL, "SetCurrentIM", GLib.Variant("(s)", ("anthy",)))
     pump(0.5)
