@@ -25,6 +25,8 @@ BUS_XML = """<node><interface name="org.freedesktop.IBus">
   <method name="CreateInputContext"><arg direction="in" type="s"/><arg direction="out" type="o"/></method>
 </interface></node>"""
 
+# the daemon's real signatures: the object path is the sender's, not a signal argument, and
+# ContentType is a writable property of the input context (there is no SetContentType)
 IC_XML = """<node><interface name="org.freedesktop.IBus.InputContext">
   <method name="ProcessKeyEvent">
     <arg direction="in" type="u"/><arg direction="in" type="u"/><arg direction="in" type="u"/>
@@ -32,13 +34,14 @@ IC_XML = """<node><interface name="org.freedesktop.IBus.InputContext">
   </method>
   <method name="SetCapabilities"><arg direction="in" type="u"/></method>
   <method name="FocusIn"/><method name="FocusOut"/><method name="Reset"/>
-  <method name="SetContentType"><arg direction="in" type="u"/><arg direction="in" type="u"/></method>
-  <method name="SetSurroundingText"><arg direction="in" type="s"/><arg direction="in" type="u"/><arg direction="in" type="u"/></method>
-  <signal name="CommitText"><arg type="o"/><arg type="v"/></signal>
-  <signal name="UpdatePreeditText"><arg type="o"/><arg type="v"/><arg type="u"/><arg type="b"/></signal>
-  <signal name="HidePreeditText"><arg type="o"/></signal>
-  <signal name="DeleteSurroundingText"><arg type="o"/><arg type="i"/><arg type="u"/></signal>
-  <signal name="ForwardKeyEvent"><arg type="o"/><arg type="u"/><arg type="u"/><arg type="u"/></signal>
+  <method name="SetSurroundingText"><arg direction="in" type="v"/><arg direction="in" type="u"/><arg direction="in" type="u"/></method>
+  <signal name="CommitText"><arg type="v"/></signal>
+  <signal name="UpdatePreeditText"><arg type="v"/><arg type="u"/><arg type="b"/></signal>
+  <signal name="HidePreeditText"/>
+  <signal name="DeleteSurroundingText"><arg type="i"/><arg type="u"/></signal>
+  <signal name="ForwardKeyEvent"><arg type="u"/><arg type="u"/><arg type="u"/></signal>
+</interface><interface name="org.freedesktop.DBus.Properties">
+  <method name="Set"><arg direction="in" type="s"/><arg direction="in" type="s"/><arg direction="in" type="v"/></method>
 </interface></node>"""
 
 calls = []   # the methods the shell called on the input context
@@ -51,13 +54,16 @@ def on_bus_call(conn, sender, path, iface, method, params, inv):
 
 def on_ic_call(conn, sender, path, iface, method, params, inv):
     calls.append(method)
-    if method == "ProcessKeyEvent":
+    if iface == "org.freedesktop.DBus.Properties" and method == "Set":
+        calls.append("Set:" + params.unpack()[1])
+        inv.return_value(None)
+    elif method == "ProcessKeyEvent":
         keyval = params.unpack()[0]
         if keyval == ord("a"):
-            conn.emit_signal(None, path, iface, "CommitText", GLib.Variant("(ov)", (path, GLib.Variant("s", "IBUS"))))
+            conn.emit_signal(None, path, iface, "CommitText", GLib.Variant("(v)", (GLib.Variant("s", "IBUS"),)))
             inv.return_value(GLib.Variant("(b)", (True,)))
         elif keyval == ord("b"):
-            conn.emit_signal(None, path, iface, "ForwardKeyEvent", GLib.Variant("(ouuu)", (path, ord("b"), 62, 0)))
+            conn.emit_signal(None, path, iface, "ForwardKeyEvent", GLib.Variant("(uuu)", (ord("b"), 62, 0)))
             inv.return_value(GLib.Variant("(b)", (True,)))
         else:
             inv.return_value(GLib.Variant("(b)", (False,)))
@@ -77,7 +83,8 @@ def main():
     conn = Gio.bus_get_sync(Gio.BusType.SESSION)
     for xml, path, handler in ((BUS_XML, "/org/freedesktop/IBus", on_bus_call), (IC_XML, IC_PATH, on_ic_call)):
         info = Gio.DBusNodeInfo.new_for_xml(xml)
-        conn.register_object(path, info.interfaces[0], handler, None, None)
+        for iface in info.interfaces:
+            conn.register_object(path, iface, handler, None, None)
     Gio.bus_own_name_on_connection(conn, "org.freedesktop.IBus", Gio.BusNameOwnerFlags.NONE, None, None)
 
     tmp = tempfile.mkdtemp(prefix="apklayer-ibus-")
@@ -95,7 +102,9 @@ def main():
                 break
             time.sleep(0.05)
     env = dict(os.environ, DISPLAY=display, XDG_RUNTIME_DIR=rt, APKLAYER_TEST_INPUT="1",
-               XDG_CONFIG_HOME=os.path.join(tmp, "config"))
+               XDG_CONFIG_HOME=os.path.join(tmp, "config"),
+               # the mock lives on the session bus; the shell asks IBUS_ADDRESS first
+               IBUS_ADDRESS=os.environ["DBUS_SESSION_BUS_ADDRESS"])
     shell_log = open(os.path.join(tmp, "shell.log"), "w+")
     shell = subprocess.Popen([BIN], env=env, stdout=subprocess.DEVNULL, stderr=shell_log)
     for _ in range(50):
@@ -173,6 +182,8 @@ def main():
         pump(150)
         if "FocusIn" not in calls:
             stop("the shell did not FocusIn the ibus context (calls: %s)" % calls)
+        if "Set:ContentType" not in calls:
+            stop("the shell did not set the ContentType property (calls: %s)" % calls)
         app_input(1, 30, 1, 0)         # 'a' down: consumed by ibus
         m = wait_for(110, 2.0)          # its CommitText signal (async) -> MSG_IME
         if not m or b"IBUS" not in m[1]:
