@@ -17,6 +17,20 @@ if not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
     sys.exit("run under dbus-run-session")
 use_display = "--use-display" in sys.argv
 
+# an IME engine activation can apply its own XKB layout to the display; remember the
+# current one so cleanup puts the owner's keyboard back exactly as it was
+def xkb_args():
+    out = subprocess.run(["setxkbmap", "-query"], capture_output=True, text=True).stdout
+    vals = dict(l.split(":", 1) for l in out.splitlines() if ":" in l)
+    args = []
+    for key in ("rules", "model", "layout", "variant", "options"):
+        v = vals.get(key, "").strip()
+        if v and v != "(null)":
+            args += ["-" + key, v]
+    return args
+
+saved_xkb = xkb_args() if use_display else None
+
 tmp = tempfile.mkdtemp(prefix="apklayer-fcitx-real-")
 rt = os.path.join(tmp, "rt")
 os.makedirs(os.path.join(rt, "apklayer"))
@@ -76,6 +90,8 @@ def cleanup():
     shell.terminate()
     shell.wait(timeout=2)
     subprocess.run(["fcitx5-remote", "-e"], env=env, capture_output=True)
+    if saved_xkb:
+        subprocess.run(["setxkbmap"] + saved_xkb, capture_output=True)
     if xvfb:
         xvfb.terminate()
         xvfb.wait(timeout=2)
