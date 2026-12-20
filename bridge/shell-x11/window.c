@@ -106,6 +106,7 @@ void window_send_configure(struct window *w)
 
 void window_focus(struct window *w, int focused)
 {
+    w->activated = focused;
     send_msg(W_TARGET(w), MSG_STATE, (int32_t[]){ W_ID(w), focused ? 1 : 0 }, 2);
     if (focused) { last_input_serial++; clipboard_push_to(w); }
 }

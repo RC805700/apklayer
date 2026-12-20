@@ -19,7 +19,7 @@ int output_refresh_mhz = 60000, output_w, output_h, output_mm_w, output_mm_h, ou
 int debug_input;
 void *text_mgr;   /* no zwp_text_input_v3 on X11 */
 int have_dri3, have_present, have_shm, have_randr;
-uint8_t dri3_base, present_base;
+uint8_t dri3_base, present_base, present_opcode;
 
 xcb_atom_t atom_wm_delete, atom_wm_name, atom_net_wm_name, atom_utf8,
            atom_net_wm_state, atom_net_wm_state_fullscreen, atom_net_wm_state_max_v,
@@ -62,10 +62,11 @@ static void init_extensions(void)
     const xcb_query_extension_reply_t *r = xcb_get_extension_data(xc, exts[0]);
     have_dri3 = r && r->present; dri3_base = r ? r->first_event : 0;
     r = xcb_get_extension_data(xc, exts[1]);
-    /* Servers without CompleteNotify events (Xvfb's Present 1.0) still accept
-     * PresentPixmap, but we cannot use it for buffer release or vsync there. */
-    have_present = r && r->present && r->first_event != 0;
+    /* Present's events (CompleteNotify) come as Generic Events (XGE) with the
+     * extension's major opcode and event type, not through first_event (which is 0). */
+    have_present = r && r->present;
     present_base = r ? r->first_event : 0;
+    present_opcode = r ? r->major_opcode : 0;
     r = xcb_get_extension_data(xc, exts[2]); have_shm = r && r->present;
     r = xcb_get_extension_data(xc, exts[3]); have_randr = r && r->present;
 }
@@ -100,6 +101,8 @@ void read_ui_scale(void)
     xcb_get_property_cookie_t q = xcb_get_property(xc, 0, root_window, atom_resource_manager, XCB_ATOM_STRING, 0, 65536 / 4);
     xcb_get_property_reply_t *r = xcb_get_property_reply(xc, q, NULL);
     int scale = 100;
+    if (getenv("APKLAYER_DEBUG_INPUT")) fprintf(stderr, "[x11-shell] RESOURCE_MANAGER: %d bytes, type %u\n",
+        r ? xcb_get_property_value_length(r) : -1, r ? r->type : 0);
     if (r && xcb_get_property_value_length(r) > 0) {
         char *text = strndup(xcb_get_property_value(r), (size_t)xcb_get_property_value_length(r));
         char *dpi = text ? strstr(text, "Xft.dpi:") : NULL;
@@ -251,6 +254,7 @@ int main(int argc, char **argv)
         { int kt = keymap_timeout(); if (kt >= 0 && (timeout < 0 || kt < timeout)) timeout = kt; }   /* timed fingers of the key mapping */
         { int st = sharpen_win_timeout(); if (st >= 0 && (timeout < 0 || st < timeout)) timeout = st; }  /* the render filter's helper */
         if (ime_timeout >= 0 && (timeout < 0 || ime_timeout < timeout)) timeout = ime_timeout;
+        framecb_timeout(&timeout);   /* frame generation's next refresh */
         display_refresh_poll();
         if (poll(pfd, (nfds_t)n, timeout) < 0 && errno != EINTR) break;
 
@@ -264,11 +268,15 @@ int main(int argc, char **argv)
                             er->error_code, er->major_code, er->minor_code, er->resource_id);
                 } else if (xi2_event(t)) {
                     xi2_events(ev, t);
-                } else if (t == present_base + XCB_PRESENT_COMPLETE_NOTIFY) {
-                    if (getenv("APKLAYER_DEBUG_INPUT")) fprintf(stderr, "[x11-shell] present complete serial %u of %u\n",
-                        ((xcb_present_complete_notify_event_t *)ev)->serial, ((xcb_present_complete_notify_event_t *)ev)->window);
-                    vsync_complete(((xcb_present_complete_notify_event_t *)ev)->serial,
-                                   ((xcb_present_complete_notify_event_t *)ev)->ust);
+                } else if (t == XCB_GE_GENERIC) {
+                    xcb_ge_generic_event_t *ge = (void *)ev;
+                    if (ge->extension == present_opcode) {
+                        xcb_present_complete_notify_event_t *pc = (void *)ev;
+                        if (pc->event_type == XCB_PRESENT_EVENT_COMPLETE_NOTIFY) {
+                            if (getenv("APKLAYER_DEBUG_INPUT")) fprintf(stderr, "[x11-shell] present complete serial %u of %u\n", pc->serial, pc->window);
+                            vsync_complete(pc->serial, pc->ust);
+                        }
+                    }
                 } else if ((t & 0x7f) == XCB_SELECTION_NOTIFY || (t & 0x7f) == XCB_SELECTION_CLEAR
                            || (t & 0x7f) == XCB_SELECTION_REQUEST || (t & 0x7f) == XCB_PROPERTY_NOTIFY) {
                     clipboard_events(ev);
@@ -299,6 +307,7 @@ int main(int argc, char **argv)
         gamepad_dispatch(pfd + 2 + CLIPBOARD_FDS + IME_FDS);
         keymap_tick();
         sharpen_win_poll();   /* the filter's helper thread and fences */
+        framecb_fire();       /* frame generation's refresh callbacks */
         vsync_due();
         for (int i = cbase; i < n; i++) {
             if (who[i]->fd >= 0 && (pfd[i].revents & POLLOUT)) client_flush(who[i]);

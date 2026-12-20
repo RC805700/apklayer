@@ -38,7 +38,11 @@
 #include <poll.h>
 #include <unistd.h>
 #include <stdint.h>
+#ifdef APKLAYER_SHELL_X11
+#include "x11shell.h"
+#else
 #include "shell.h"
+#endif
 
 #ifdef HAVE_SHARPEN
 #include "framegen_int.h"
@@ -134,7 +138,7 @@ static void drop_first(struct fgwin *fg, int k)
 /* cancel every draw (their slots were never shown: back to the ring) and the frame callback; queued app buffers go back after a bounded GPU wait */
 static void cancel_flight(struct fgwin *fg)
 {
-    if (fg->cb) { wl_callback_destroy(fg->cb); fg->cb = NULL; }
+    if (fg->cb) { fgc_cb_cancel(fg->cb); fg->cb = NULL; }
     drop_from(fg, 0);
     for (int i = 0; i < fg->nz; i++) {  /* rare (resize, shutdown, a fault): the app must not draw into a buffer the GPU still reads */
         struct pollfd pf = { fg->zq[i].fence, POLLIN, 0 };
@@ -176,13 +180,12 @@ static void latch_off(struct fgwin *fg, int global)
     fprintf(stderr, "[shell] %s: frame generation off%s\n", fg->w->title, global ? " (a draw failed: every window)" : "");
 }
 
-static void frame_done(void *data, struct wl_callback *cb, uint32_t ms);
-static const struct wl_callback_listener frame_listener = { frame_done };
+static void frame_done(struct fgwin *fg, uint32_t ms);
+static void frame_done_tramp(void *data, uint32_t ms) { frame_done(data, ms); }
 
 static void arm(struct fgwin *fg)
 {
-    fg->cb = wl_surface_frame(fg->w->surface);
-    wl_callback_add_listener(fg->cb, &frame_listener, fg);
+    fg->cb = fgc_cb_request(frame_done_tramp, fg);
 }
 
 /* the picture at display time disp: the pair (a, b) at t (a == b: one picture alone); over: the timeline is past cur (the next frame is late) */
@@ -284,10 +287,10 @@ static int commit_due(struct fgwin *fg, long long T)
     if (k < 0) return 0;
     drop_first(fg, k);
     struct fgpic p = fg->q[0];
-    if (fg->cb) { wl_callback_destroy(fg->cb); fg->cb = NULL; }
+    if (fg->cb) { fgc_cb_cancel(fg->cb); fg->cb = NULL; }
     arm(fg);
     if (sharpen_win_commit_blend(fg->w, p.slot, p.fresh, fg->up ? fg->uw : fg->ow, fg->up ? fg->uh : fg->oh) < 0) {  /* the slot lost its dmabuf: latch this window off */
-        wl_callback_destroy(fg->cb); fg->cb = NULL;
+        fgc_cb_cancel(fg->cb); fg->cb = NULL;
         latch_off(fg, 0);
         return 1;
     }
@@ -306,7 +309,6 @@ static int commit_due(struct fgwin *fg, long long T)
  * the one on screen again, or (cur on screen, nothing newer) idle */
 static void step(struct fgwin *fg, long long now)
 {
-    struct window *w = fg->w;
     if (fg->cur < 0) { fg->cycle_ms = 0; return; }
     double per = fgc_period_us(fg);
     if (fg->prev >= 0 && fg->ia_n >= FG_MIN_SAMPLES && fg->app_us > 0) { fgc_margin_us(fg, per); fgc_pick_stride(fg, fg->app_us / per); }
@@ -327,19 +329,16 @@ static void step(struct fgwin *fg, long long now)
         return;
     }
     arm(fg);                                               /* the same picture this refresh: keep the callback coming without a draw */
-    surface_damage(w->surface, 0, 0, 1, 1);
     fg->c_idx = T;
-    wl_surface_commit(w->surface);
+    fgc_commit(fg);
     if (fgc_debug()) fg->st_repeat++;
 }
 
 /* a refresh: lock the grid onto it, then the next picture */
-static void frame_done(void *data, struct wl_callback *cb, uint32_t ms)
+static void frame_done(struct fgwin *fg, uint32_t ms)
 {
     (void)ms;
-    struct fgwin *fg = data;
-    if (fg->cb == cb) fg->cb = NULL;
-    wl_callback_destroy(cb);
+    fg->cb = NULL;                                         /* the callback that fired */
     if (fg->dead) return;
     long long now = fgc_mono_us();
     fgc_measure_refresh(fg, now);

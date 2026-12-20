@@ -99,15 +99,20 @@ void window_present_slot(struct window *w, xcb_pixmap_t pixmap, int slot)
 }
 
 /* dmabuf: m[1] buf, m[2] fourcc, m[3] w, m[4] h, m[5] planes, m[6/7] modifier,
- * m[8..11] strides, m[12..15] offsets (shell.h MSG_DMABUF_FRAME). fds are borrowed. */
+ * m[8..11] strides, m[12..15] offsets (shell.h MSG_DMABUF_FRAME). fds are borrowed: the
+ * request takes its copies (libxcb closes the fds it sends), so the caller's stay usable
+ * for the copy fallback and for the render filter's own import. */
 static xcb_pixmap_t import_dri3(struct window *w, const int32_t *m, const int *fds, int nfds)
 {
     xcb_pixmap_t p = xcb_generate_id(xc);
     uint64_t mod = ((uint64_t)(uint32_t)m[7] << 32) | (uint32_t)m[6];
+    int32_t dupfds[4];
+    for (int i = 0; i < nfds && i < 4; i++) dupfds[i] = dup(fds[i]);
     xcb_void_cookie_t ck = xcb_dri3_pixmap_from_buffers_checked(xc, p, w->xwin, nfds,
         m[3], m[4], m[8], m[12], m[9], m[13], m[10], m[14], m[11], m[15],
-        24, 32, mod, fds);
+        24, 32, mod, dupfds);
     xcb_generic_error_t *e = xcb_request_check(xc, ck);
+    for (int i = 0; i < nfds && i < 4; i++) close(dupfds[i]);
     if (e) { free(e); return 0; }
     return p;
 }
@@ -116,12 +121,12 @@ static xcb_pixmap_t import_dri3(struct window *w, const int32_t *m, const int *f
  * servers without a usable DRI3 import (a modifier/non-GPU buffer). */
 static xcb_pixmap_t copy_dmabuf(struct window *w, const int32_t *m, const int *fds, int nfds)
 {
-    if (nfds < 1 || (m[2] != DRM_FORMAT_XRGB8888 && m[2] != DRM_FORMAT_ARGB8888)) return 0;
+    if (nfds < 1 || (m[2] != DRM_FORMAT_XRGB8888 && m[2] != DRM_FORMAT_ARGB8888)) { if (getenv("APKLAYER_DEBUG_INPUT")) fprintf(stderr, "[x11-shell] copy: format %x nfds %d\n", m[2], nfds); return 0; }
     uint32_t stride = m[8], h = m[4], wpx = m[3];
     if (!stride || !h || !wpx || stride > 65536) return 0;
     size_t bytes = (size_t)stride * h;
     void *src = mmap(NULL, bytes, PROT_READ, MAP_SHARED, fds[0], 0);
-    if (src == MAP_FAILED) return 0;
+    if (src == MAP_FAILED) { if (getenv("APKLAYER_DEBUG_INPUT")) fprintf(stderr, "[x11-shell] copy: mmap %zu bytes of fd %d: %s\n", bytes, fds[0], strerror(errno)); return 0; }
     uint8_t *dst = malloc(bytes);
     if (!dst) { munmap(src, bytes); return 0; }
     memcpy(dst, src, bytes);

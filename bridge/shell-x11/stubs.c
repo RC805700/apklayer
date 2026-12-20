@@ -2,15 +2,6 @@
  * present means the app never waits for an answer the shell cannot give. */
 #include "x11shell.h"
 
-/* Frame generation (framegen.c) is Wayland-only for now: its entry points do nothing,
- * so a window with the filter runs the FSR/neural pass alone. */
-int fgwin_want(const struct window *w) { (void)w; return 0; }
-int fgwin_set(const struct window *w) { (void)w; return 0; }
-int fgwin_picture(struct window *w, int slot, int fresh, int ow, int oh) { (void)w; (void)slot; (void)fresh; (void)ow; (void)oh; return 0; }
-void fgwin_poll(struct window *w) { (void)w; }
-int fgwin_busy(struct window *w) { (void)w; return 0; }
-int fgwin_upscales(const struct window *w) { (void)w; return 0; }
-
 /* Halium's android_wlegl gralloc handles have no X11 path (desktops use dmabuf). */
 void window_gralloc_frame(struct window *w, const int32_t *m, uint32_t len, const int *fds, int nfds)
 { (void)w; (void)m; (void)len; (void)fds; (void)nfds; }

@@ -34,8 +34,9 @@ if x11_deps[0].found() and x11_deps[1].found() and x11_deps[2].found() and x11_d
   gbm_dep = dependency('gbm', required: false)
   gles_dep = dependency('glesv2', required: false)
   if egl_dep.found() and gbm_dep.found() and gles_dep.found()
-    x11_src += ['sharpen_win_x11.c', '../shell/sharpen.c', '../shell/sharpen_fg.c', '../shell/sharpen_smaa.c', '../shell/sharpen_cmaa.c',
-                '../shell/sharpen_temporal.c', '../shell/sharpen_nn.c', '../shell/sharpen_flow.c', '../shell/sharpen_gputime.c']
+    x11_src += ['sharpen_win_x11.c', 'framecb_x11.c', '../shell/sharpen.c', '../shell/sharpen_fg.c', '../shell/sharpen_smaa.c',
+                '../shell/sharpen_cmaa.c', '../shell/sharpen_temporal.c', '../shell/sharpen_nn.c', '../shell/sharpen_flow.c',
+                '../shell/sharpen_gputime.c', '../shell/framegen.c', '../shell/framegen_clock.c']
     x11_deps += [egl_dep, gbm_dep, gles_dep]
     x11_args += '-DHAVE_SHARPEN'
     vk_inc = []

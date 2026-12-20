@@ -3,7 +3,11 @@
 #ifndef APKLAYER_FRAMEGEN_INT_H
 #define APKLAYER_FRAMEGEN_INT_H
 #ifdef HAVE_SHARPEN
+#ifdef APKLAYER_SHELL_X11
+#include "x11shell.h"
+#else
 #include "shell.h"
+#endif
 #include "sharpen.h"
 
 #define FG_WIN 9              /* median window of app inter-arrival samples (odd) */
@@ -64,7 +68,7 @@ struct fgwin {
     int nz;
     int late;                 /* a refresh came before its picture was drawn: commit it when its fence signals (fgwin_poll) */
     int depth;                /* pictures drawn ahead in use (the pacing line) */
-    struct wl_callback *cb;   /* our frame callback (NULL = idle) */
+    struct fgc_cb *cb;        /* our frame callback (NULL = idle) */
     long long cycle_ms;       /* last refresh step (the watchdog; 0 = idle) */
     int dead, slot_misses;
     long long st_t0, st_last; /* statistics (APKLAYER_FRAMEGEN_DEBUG) */
@@ -72,6 +76,12 @@ struct fgwin {
     double st_pos; long long st_idx;  /* the last commit's place on the app's clock and its refresh (motion stills and skips) */
     double st_sum, st_sum2, st_max;
 };
+
+/* The refresh callback, per backend (framecb.c on Wayland, framecb_x11.c on X11): the next refresh
+ * of the window, a commit that keeps it coming while the same picture stays, and cancel. */
+struct fgc_cb *fgc_cb_request(void (*done)(void *data, uint32_t ms), void *data);
+void fgc_cb_cancel(struct fgc_cb *cb);
+void fgc_commit(struct fgwin *fg);
 
 /* framegen_clock.c */
 int fgc_debug(void);                                         /* the pacing line: on unless APKLAYER_FRAMEGEN_DEBUG=0 */

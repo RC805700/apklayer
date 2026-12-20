@@ -97,6 +97,9 @@ struct dbuf {
     int valid;                  /* the slot holds a usable pixmap */
 };
 
+struct fgwin;    /* frame generation's state (bridge/shell/framegen.c) */
+struct fgc_cb;   /* a refresh callback (framecb_x11.c) */
+
 struct window {
     struct client *client;
     int id, w, h;               /* w,h: pixels of the shown buffer */
@@ -109,6 +112,8 @@ struct window {
     int plain_buf;              /* the app buffer on screen as it is (-1: the filter's picture) */
     int configured;
     int mapped;
+    int activated;              /* it has the input focus */
+    int suspended;              /* the compositor suspended it (never on X11) */
     int mobile;
     int mode;
     int navbar_pref;
@@ -136,6 +141,7 @@ struct window {
     int pending_damage[4];
     int32_t pending_ddamage[4];
     void *sharp;                /* the render filter's state (sharpen_win_x11.c) */
+    struct fgwin *fg;           /* frame generation's state (bridge/shell/framegen.c) */
 };
 
 #define W_TARGET(w) ((w)->proxy ? (w)->proxy : (w)->client)
@@ -158,7 +164,7 @@ void read_ui_scale(void);
 extern int debug_input;
 extern void *text_mgr;              /* no text-input-v3 on X11: always NULL in this backend */
 extern int have_dri3, have_present, have_shm, have_randr;
-extern uint8_t dri3_base, present_base;
+extern uint8_t dri3_base, present_base, present_opcode;
 extern xcb_atom_t atom_wm_delete, atom_wm_name, atom_net_wm_name, atom_utf8,
                  atom_net_wm_state, atom_net_wm_state_fullscreen, atom_net_wm_state_max_v,
                  atom_net_wm_state_max_h, atom_net_active, atom_net_frame_extents,
@@ -252,6 +258,8 @@ int fgwin_picture(struct window *w, int slot, int fresh, int ow, int oh);
 void fgwin_poll(struct window *w);
 int fgwin_busy(struct window *w);
 int fgwin_upscales(const struct window *w);
+void framecb_timeout(int *timeout);   /* framecb_x11.c: the wait until the next refresh callback */
+void framecb_fire(void);              /* run the callbacks that are due */
 
 void input_init(void);
 void input_events(xcb_generic_event_t *ev);
@@ -268,6 +276,8 @@ void cursor_text(struct window *w);
 void keyboard_inject_focus(struct window *w);
 
 void vsync_init(void);
+int window_refresh_mhz(const struct window *w);
+int window_app_refresh_mhz(const struct window *w);
 void client_vsync_request(struct client *c, int id);
 void client_vsync_forget(struct client *c);
 void vsync_source_changed(void);

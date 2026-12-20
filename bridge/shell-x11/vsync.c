@@ -5,6 +5,10 @@
 
 void vsync_init(void) { }
 
+/* The window's output rate: one screen on X11 (a per-window output would need RandR tracking). */
+int window_refresh_mhz(const struct window *w) { (void)w; return output_refresh_mhz; }
+int window_app_refresh_mhz(const struct window *w) { return window_refresh_mhz(w); }
+
 struct request { struct client *c; int id; };
 static struct request requests[MAX_WINDOWS];
 static uint64_t slots;

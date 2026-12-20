@@ -20,7 +20,7 @@ static int current_kind = -1;
 void cursor_init(void)
 {
 #ifdef HAVE_XCB_CURSOR
-    if (!xcb_cursor_context_new(xc, screen, &ctx)) { fprintf(stderr, "[x11-shell] no cursor theme\n"); return; }
+    if (xcb_cursor_context_new(xc, screen, &ctx) != 0) { fprintf(stderr, "[x11-shell] no cursor theme\n"); return; }
     static const char *const names[CUR_N] = {
         "default", "text", "left_side", "right_side", "top_side", "bottom_side",
         "top_left_corner", "top_right_corner", "bottom_left_corner", "bottom_right_corner", "fleur" };

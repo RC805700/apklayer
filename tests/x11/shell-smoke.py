@@ -12,19 +12,26 @@ BIN = sys.argv[1] if len(sys.argv) > 1 else ""
 if not BIN or not os.access(BIN, os.X_OK):
     sys.exit("usage: shell-smoke.py <built apklayer-shell-x11>")
 
-display = ":177"
+# SHELL_SMOKE_USE_DISPLAY=1 runs against the desktop in $DISPLAY instead of starting Xvfb
+# (a real server: DRI3, Present with CompleteNotify, Xft.dpi; a short window shows there).
+use_display = os.environ.get("SHELL_SMOKE_USE_DISPLAY") == "1"
+display = os.environ.get("DISPLAY", "") if use_display else ":177"
+if not display:
+    sys.exit("SHELL_SMOKE_USE_DISPLAY=1 needs DISPLAY")
 tmp = tempfile.mkdtemp(prefix="apklayer-x11-smoke-")
 rt = os.path.join(tmp, "rt")
 os.makedirs(os.path.join(rt, "apklayer"))
 env = dict(os.environ, DISPLAY=display, XDG_RUNTIME_DIR=rt, APKLAYER_TEST_INPUT="1",
            XDG_CONFIG_HOME=os.path.join(tmp, "config"))   # the key mapping's profile files
-xvfb = subprocess.Popen(["Xvfb", display, "-screen", "0", "1280x800x24", "-nolisten", "tcp"],
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
-sock_path = "/tmp/.X11-unix/X177"
-for _ in range(50):
-    if os.path.exists(sock_path):
-        break
-    time.sleep(0.05)
+xvfb = None
+if not use_display:
+    xvfb = subprocess.Popen(["Xvfb", display, "-screen", "0", "1280x800x24", "-nolisten", "tcp"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    sock_path = "/tmp/.X11-unix/X177"
+    for _ in range(50):
+        if os.path.exists(sock_path):
+            break
+        time.sleep(0.05)
 shell_log = open(os.path.join(tmp, "shell.log"), "w+")
 shell = subprocess.Popen([BIN], env=env, stdout=subprocess.DEVNULL, stderr=shell_log)
 for _ in range(50):
@@ -34,9 +41,9 @@ for _ in range(50):
 
 def fail(msg):
     shell.terminate()
-    xvfb.terminate()
+    if xvfb: xvfb.terminate()
     shell.wait(timeout=2)
-    xvfb.wait(timeout=2)
+    if xvfb: xvfb.wait(timeout=2)
     shell_log.seek(0)
     err = shell_log.read() if os.environ.get("SHELL_SMOKE_VERBOSE") else ""
     sys.exit("FAIL " + msg + ("\n--- shell log ---\n" + err if err else ""))
@@ -99,11 +106,13 @@ try:
     send(8, struct.pack("<20i", *v), [fd])
     if not wait_for(114):
         fail("no DMABUF_RELEASE")
-    # The same frame with the render-filter flag (bit 0 of the flags word): under Xvfb there is
-    # no DRI3, so the filter must fall back to showing the app's own buffer and releasing it.
-    send(8, struct.pack("<21i", *(v + [1])), [fd])
-    if not wait_for(114):
-        fail("no DMABUF_RELEASE from a filtered frame's fallback")
+    # The same frame with the render-filter flag (bit 0 of the flags word) and with a
+    # frame-generation multiplier (bits 14-16, 2x): under Xvfb there is no DRI3, so neither
+    # the filter nor framegen can engage and the app's own buffer must be shown and released.
+    for flags, what in ((1, "filter-flagged"), (2 << 14, "framegen-flagged")):
+        send(8, struct.pack("<21i", *(v + [flags])), [fd])
+        if not wait_for(114):
+            fail("no DMABUF_RELEASE from a %s frame's fallback" % what)
     os.close(fd)
 
     send(7, struct.pack("<i", 1))
@@ -160,8 +169,11 @@ except Exception as e:
     fail("%s: %s (messages seen: %s)" % (type(e).__name__, e, seen))
 finally:
     shell.terminate()
-    xvfb.terminate()
+    if xvfb: xvfb.terminate()
     shell.wait(timeout=2)
-    xvfb.wait(timeout=2)
+    if xvfb: xvfb.wait(timeout=2)
 
-print("OK: CONFIGURE, DMABUF_FRAME/RELEASE (plain and filter-flagged), VSYNC, touch/mapped key/close")
+print("OK: CONFIGURE, DMABUF_FRAME/RELEASE (plain, filter- and framegen-flagged), VSYNC, touch/mapped key/close")
+if os.environ.get("SHELL_SMOKE_VERBOSE"):
+    shell_log.seek(0)
+    print("--- shell log ---\n" + shell_log.read())
