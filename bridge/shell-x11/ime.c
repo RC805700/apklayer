@@ -242,6 +242,11 @@ void text_input_enable(struct window *w, int enable)
         ibus_enable(w, enable);
         return;
     }
+    if (fcitx_available()) {
+        if (enable == 0 || enable == 1) { w->text_input_enabled = enable; w->ime_hidden = 0; }
+        fcitx_enable(w, enable);
+        return;
+    }
     if ((!enable || enable == 4) && mwin != w) return;
     if (!conn && (tried++ || !connect_server())) return;
     if (enable == 1 || mwin != w) { g_free(surround); surround = NULL; cursor = anchor = 0; }
@@ -272,6 +277,7 @@ void text_input_enable(struct window *w, int enable)
 void text_input_surrounding(struct window *w, int cur, int anc, const char *text, size_t len)
 {
     if (ibus_available()) { ibus_surrounding(w, cur, anc, text, len); return; }
+    if (fcitx_available()) { fcitx_surrounding(w, cur, anc, text, len); return; }
     if (w != mwin || !conn) return;
     g_free(surround);
     surround = g_utf8_make_valid(text, (gssize)len);

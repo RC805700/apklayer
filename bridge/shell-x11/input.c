@@ -78,9 +78,9 @@ void x11_key(struct window *w, uint32_t evdev, uint16_t state, int down)
     if (keymap_key(w, (int)evdev, down)) return;  /* a mapped key is a finger, not a key (keymap.c) */
     xcb_keycode_t kc = (xcb_keycode_t)(evdev + 8);
     xcb_keysym_t sym = xcb_key_symbols_get_keysym(symbols, kc, 0);
-    static int ibus_eaten;
-    if (!down && ibus_eaten == (int)kc) { ibus_eaten = 0; return; }
-    if (down && ibus_key(w, kc, state, sym)) { ibus_eaten = (int)kc; return; }
+    static int ime_eaten;
+    if (!down && ime_eaten == (int)kc) { ime_eaten = 0; return; }
+    if (down && (ibus_key(w, kc, state, sym) || fcitx_key(w, kc, state, sym))) { ime_eaten = (int)kc; return; }
     int32_t uni = 0;
     int32_t code = x11_keysym_to_android(sym, &uni);
     int32_t v[5] = { W_ID(w), down ? 0 : 1, code, uni, (int32_t)meta(state) };
