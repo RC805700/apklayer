@@ -11,10 +11,6 @@ void window_gamemode(int on)
         if (windows[i].xwin) window_set_fullscreen(&windows[i], on);
 }
 
-/* The key mapping (docs/KEYMAP.md) is not ported: keys and axes reach the app as
- * themselves. bridge/shell/gamepad.c asks these before it forwards one. */
-int keymap_key(struct window *w, int code, int down) { (void)w; (void)code; (void)down; return 0; }
-int keymap_abs(struct window *w, int code, int value, int fd) { (void)w; (void)code; (void)value; (void)fd; return 0; }
 
 /* Message: {utf8 window title "\0" utf8 xdg-activation token or ""}. On X11 we
  * approximate xdg_activation_v1 with EWMH _NET_ACTIVE_WINDOW. */

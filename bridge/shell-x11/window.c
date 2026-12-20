@@ -36,6 +36,23 @@ void window_to_app(const struct window *w, int *x, int *y)
     (void)w; (void)x; (void)y;  /* no orientation on X11 */
 }
 
+/* The app's logical content size: the window in physical pixels over the session scale. */
+void window_app_size(const struct window *w, int *aw, int *ah)
+{
+    int scale = output_scale > 0 ? output_scale : 100;
+    *aw = (w->client_w > 0 ? w->client_w : w->w) * 100 / scale;
+    *ah = (w->client_h > 0 ? w->client_h : w->h) * 100 / scale;
+}
+
+/* Logical -> physical pixels of that window (the app renders logical * scale). */
+void window_output_px(const struct window *w, int lw, int lh, int *ow, int *oh)
+{
+    (void)w;
+    int scale = output_scale > 0 ? output_scale : 100;
+    *ow = (lw * scale + 99) / 100;
+    *oh = (lh * scale + 99) / 100;
+}
+
 /* The Android density bucket nearest the screen's real dpi (mobile.c's rule: a handheld panel gets its physical density,
  * a monitor 160 * the UI scale). */
 int x11_display_density(void)

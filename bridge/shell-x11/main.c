@@ -246,6 +246,7 @@ int main(int argc, char **argv)
             pfd[n++] = (struct pollfd){ .fd = clients[i].fd, .events = (short)(POLLIN | (clients[i].pend_len ? POLLOUT : 0)) };
         }
         int timeout = vsync_timeout();
+        { int kt = keymap_timeout(); if (kt >= 0 && (timeout < 0 || kt < timeout)) timeout = kt; }   /* timed fingers of the key mapping */
         if (ime_timeout >= 0 && (timeout < 0 || ime_timeout < timeout)) timeout = ime_timeout;
         display_refresh_poll();
         if (poll(pfd, (nfds_t)n, timeout) < 0 && errno != EINTR) break;
@@ -293,6 +294,7 @@ int main(int argc, char **argv)
         clipboard_dispatch(pfd + 2);
         ime_dispatch(pfd + 2 + CLIPBOARD_FDS);
         gamepad_dispatch(pfd + 2 + CLIPBOARD_FDS + IME_FDS);
+        keymap_tick();
         vsync_due();
         for (int i = cbase; i < n; i++) {
             if (who[i]->fd >= 0 && (pfd[i].revents & POLLOUT)) client_flush(who[i]);

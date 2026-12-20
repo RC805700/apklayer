@@ -1,6 +1,10 @@
 /* keymap.c and keymap_edit.c share this (docs/KEYMAP.md): the mapping state of one window and what the editor needs of the core. */
 #pragma once
+#ifdef APKLAYER_SHELL_X11
+#include "x11shell.h"
+#else
 #include "shell.h"
+#endif
 #include <cairo.h>
 
 #define KM_MAXB 48

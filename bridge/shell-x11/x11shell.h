@@ -24,6 +24,7 @@
 #include <unistd.h>
 #include <xcb/xcb.h>
 #include <xcb/xcb_image.h>
+#include <cairo.h>
 
 /* ---- wire protocol: kept in sync with ../shell/shell.h ---- */
 enum { MSG_HELLO = 1, MSG_WINDOW_CREATE, MSG_FRAME, MSG_WINDOW_DESTROY,
@@ -187,6 +188,24 @@ void window_set_fullscreen(struct window *w, int on);
 void window_set_dark(struct window *w, int dark);
 void window_send_configure(struct window *w);
 int x11_display_density(void);
+void window_app_size(const struct window *w, int *aw, int *ah);   /* logical content size */
+void window_output_px(const struct window *w, int lw, int lh, int *ow, int *oh);  /* logical -> physical */
+
+/* key mapping (bridge/shell/keymap.c, docs/KEYMAP.md) */
+void keymap_enter(struct window *w);
+void keymap_leave(void);
+int keymap_key(struct window *w, int code, int down);
+int keymap_button(struct window *w, uint32_t button, int pressed, int x, int y);
+int keymap_pointer(struct window *w, int x, int y);
+int keymap_motion(struct window *w, double dx, double dy);
+int keymap_abs(struct window *w, int code, int value, int fd);
+int keymap_timeout(void);
+void keymap_tick(void);
+int keymap_dump(struct window *w, const char *path);
+void keymap_window_gone(struct window *w);
+void keymap_overlay_draw(struct window *w, void (*draw)(cairo_t *, int, int, void *), void *ctx);
+void keymap_overlay_png(struct window *w, void (*draw)(cairo_t *, int, int, void *), void *ctx, const char *path);
+void keymap_overlay_forget(struct window *w);
 int window_has_navbar(const struct window *w);
 void window_metrics(struct window *w);
 int window_nav_strip(const struct window *w, int y);   /* y is in the navigation bar strip */
@@ -206,6 +225,8 @@ int xi2_event(uint8_t type);
 void xi2_events(xcb_generic_event_t *ev, uint8_t type);
 void xi2_forget_window(struct window *w);
 void pointerlock_set(struct window *w, int on);
+int pointerlock_wanted(const struct window *w);
+uint32_t kb_android_meta(void);   /* Android KeyEvent meta bits of the modifiers held now */
 void cursor_init(void);
 void cursor_for(struct window *w, int x, int y);
 void cursor_text(struct window *w);

@@ -60,6 +60,8 @@ static int32_t inject(struct window *w, const int32_t *v, const char *text)
         window_focus(w, 1);
         return 0;
     case TEST_KEY: {
+        /* as the real key path (input.c key_event): a mapped key becomes a finger and goes no further */
+        if (keymap_key(w, v[1], v[2])) return 0;
         int32_t uni;
         int32_t code = key_code((uint32_t)v[1], &uni);
         send_msg(W_TARGET(w), MSG_KEY, (int32_t[]){ W_ID(w), v[2] ? 0 : 1, code, uni, 0 }, 5);

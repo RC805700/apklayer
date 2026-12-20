@@ -16,7 +16,8 @@ display = ":177"
 tmp = tempfile.mkdtemp(prefix="apklayer-x11-smoke-")
 rt = os.path.join(tmp, "rt")
 os.makedirs(os.path.join(rt, "apklayer"))
-env = dict(os.environ, DISPLAY=display, XDG_RUNTIME_DIR=rt, APKLAYER_TEST_INPUT="1")
+env = dict(os.environ, DISPLAY=display, XDG_RUNTIME_DIR=rt, APKLAYER_TEST_INPUT="1",
+           XDG_CONFIG_HOME=os.path.join(tmp, "config"))   # the key mapping's profile files
 xvfb = subprocess.Popen(["Xvfb", display, "-screen", "0", "1280x800x24", "-nolisten", "tcp"],
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
 sock_path = "/tmp/.X11-unix/X177"
@@ -24,7 +25,8 @@ for _ in range(50):
     if os.path.exists(sock_path):
         break
     time.sleep(0.05)
-shell = subprocess.Popen([BIN], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+shell_log = open(os.path.join(tmp, "shell.log"), "w+")
+shell = subprocess.Popen([BIN], env=env, stdout=subprocess.DEVNULL, stderr=shell_log)
 for _ in range(50):
     if os.path.exists(os.path.join(rt, "apklayer/shell.sock")):
         break
@@ -35,7 +37,9 @@ def fail(msg):
     xvfb.terminate()
     shell.wait(timeout=2)
     xvfb.wait(timeout=2)
-    sys.exit("FAIL " + msg)
+    shell_log.seek(0)
+    err = shell_log.read() if os.environ.get("SHELL_SMOKE_VERBOSE") else ""
+    sys.exit("FAIL " + msg + ("\n--- shell log ---\n" + err if err else ""))
 
 try:
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -75,7 +79,7 @@ try:
                 return None
             if m[0] == want:
                 return m
-            seen.append(m[0])
+            seen.append(m)
 
     send(1, struct.pack("<i", os.getpid()) + b"smoke.app")
     send(15, struct.pack("<iii", 1, 1, 0))
@@ -102,28 +106,57 @@ try:
         fail("no VSYNC")
 
     def test_input(kind, a, b, c, text=b""):
+        """Sends one TEST_INPUT and returns the messages the shell sent before TEST_DONE."""
+        del seen[:]
         payload = struct.pack("<4i", kind, a, b, c) + b"smoke.app\0" + text
         send(11, payload)
         m = wait_for(115)
         if not m or struct.unpack("<i", m[1][:4])[0] != 0:
             fail("test input %d refused" % kind)
+        return list(seen)
+
+    def touch(msgs, action, finger=None):
+        for t, d in msgs:
+            if t != 111:
+                continue
+            got = struct.unpack("<5i", d[:20])
+            if got[1] == action and (finger is None or got[2] == finger):
+                return True
+        return False
 
     test_input(0, 0, 0, 0)            # TEST_FOCUS
     test_input(1, 30, 1, 0)           # TEST_KEY: evdev 30 = 'a' down
     test_input(1, 30, 0, 0)           # 'a' up
-    test_input(3, 5, 5, 0)            # TEST_TOUCH down at 5,5
-    test_input(3, 5, 5, 2)            # move
-    test_input(3, 5, 5, 1)            # up
-    test_input(8, 0, 0, 0)            # TEST_CLOSE: CLOSE (103) goes to the app, then TEST_DONE
-    if 103 not in seen:
+    if not touch(test_input(3, 0, 5, 5), 0):   # TEST_TOUCH {action, x, y}: down at 5,5
+        fail("touch down not forwarded")
+    if not touch(test_input(3, 2, 5, 5), 2):
+        fail("touch move not forwarded")
+    if not touch(test_input(3, 1, 5, 5), 1):
+        fail("touch up not forwarded")
+
+    # The key mapping (keymap.c): 'a' as a tap at the middle of the app's area -> a finger, id 1000.
+    kmdir = os.path.join(rt, "..", "config", "apklayer", "keymap")
+    os.makedirs(kmdir, exist_ok=True)
+    with open(os.path.join(kmdir, "smoke.app.conf"), "w") as f:
+        f.write("tap a 0.5 0.5\n")
+    test_input(1, 66, 1, 0)           # F8 (the default toggle) turns the mapping on
+    test_input(1, 66, 0, 0)
+    msgs = test_input(1, 30, 1, 0)    # 'a' down: no key goes to the app, a tap is a finger down + up
+    if not touch(msgs, 0, finger=1000) or not touch(msgs, 1, finger=1000):
+        fail("a mapped key did not become a finger")
+    test_input(1, 30, 0, 0)           # 'a' up: nothing left over
+
+    if 103 not in [t for t, _ in test_input(8, 0, 0, 0)]:   # TEST_CLOSE: CLOSE (103) goes to the app, then TEST_DONE
         fail("no CLOSE after TEST_CLOSE")
 
     send(4, struct.pack("<i", 1))
     s.close()
+except Exception as e:
+    fail("%s: %s (messages seen: %s)" % (type(e).__name__, e, seen))
 finally:
     shell.terminate()
     xvfb.terminate()
     shell.wait(timeout=2)
     xvfb.wait(timeout=2)
 
-print("OK: CONFIGURE, DMABUF_FRAME/RELEASE, VSYNC")
+print("OK: CONFIGURE, DMABUF_FRAME/RELEASE, VSYNC, touch/mapped key/close")

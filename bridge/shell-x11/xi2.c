@@ -106,6 +106,8 @@ static void send_mouse(int kind, int a, int b, int x, int y)
     send_msg(W_TARGET(mouse_wanted), MSG_MOUSE, (int32_t[]){ W_ID(mouse_wanted), kind, a, b, x, y }, 6);
 }
 
+int pointerlock_wanted(const struct window *w) { return w && mouse_wanted == w; }
+
 void pointerlock_set(struct window *w, int on)
 {
     if (!on) {
@@ -170,8 +172,9 @@ void xi2_events(xcb_generic_event_t *ev, uint8_t type)
         xcb_input_fp3232_t *ax = xcb_input_raw_button_press_axisvalues_raw(e);
         int n = xcb_input_raw_button_press_axisvalues_raw_length(e);
         if (mouse_active && n >= 2) {
-            int dx = (int)(fp3232(&ax[0]) * 100), dy = (int)(fp3232(&ax[1]) * 100);
-            send_mouse(MOUSE_MOTION, dx, dy, 0, 0);
+            double dx = fp3232(&ax[0]), dy = fp3232(&ax[1]);
+            if (keymap_motion(mouse_wanted, dx, dy)) return;  /* mouse look: a finger drags, the app sees no mouse (keymap.c) */
+            send_mouse(MOUSE_MOTION, (int)(dx * 100), (int)(dy * 100), 0, 0);
         }
         return;
     }

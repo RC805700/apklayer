@@ -64,8 +64,13 @@ static uint32_t meta(uint16_t state)
     return m;
 }
 
+static uint16_t last_state;           /* the modifiers of the last input event: the key mapping asks (kb_android_meta) */
+uint32_t kb_android_meta(void) { return meta(last_state); }
+
 static void key_event(struct window *w, xcb_key_press_event_t *e, int down)
 {
+    last_state = e->state;
+    if (keymap_key(w, (int)e->detail - 8, down)) return;  /* a mapped key is a finger, not a key (keymap.c); X keycodes are evdev + 8 */
     xcb_keysym_t sym = xcb_key_symbols_get_keysym(symbols, e->detail, 0);
     int32_t uni = 0;
     int32_t code = keysym_to_android(sym, &uni);
@@ -108,10 +113,24 @@ static int resize_direction(const struct window *w, int x, int y)
 /* A press in the navigation strip on button 1: the bar takes it, and releasing there is Back. */
 static struct window *nav_pressed;
 
+/* X button numbers as evdev codes (the codes the key mapping binds: BTN_LEFT ... BTN_EXTRA). */
+static uint32_t evdev_button(uint32_t b)
+{
+    switch (b) {
+    case 1: return 0x110;  /* BTN_LEFT */
+    case 2: return 0x112;  /* BTN_MIDDLE */
+    case 3: return 0x111;  /* BTN_RIGHT */
+    case 8: return 0x113;  /* BTN_SIDE */
+    case 9: return 0x114;  /* BTN_EXTRA */
+    default: return b;
+    }
+}
+
 static void button_event(struct window *w, xcb_button_press_event_t *e, int down)
 {
     int x = e->event_x, y = e->event_y;
     uint32_t b = e->detail;
+    last_state = e->state;
     int32_t v[6];
     if (b == 4 || b == 5 || b == 6 || b == 7) {
         if (!down || window_nav_strip(w, y)) return;
@@ -124,6 +143,7 @@ static void button_event(struct window *w, xcb_button_press_event_t *e, int down
         send_msg(W_TARGET(w), MSG_SCROLL, v, 6);
         return;
     }
+    if (keymap_button(w, evdev_button(b), down, x, y)) return;  /* a mapped button is a finger (keymap.c) */
     if (b == 8 || b == 9) {  /* the mouse's back/side button is Android's Back */
         if (down) window_send_back(w, 0);
         return;
@@ -163,6 +183,7 @@ void input_events(xcb_generic_event_t *ev)
         xcb_motion_notify_event_t *e = (void *)ev;
         struct window *w = window_for_window(e->event);
         if (w) {
+            if (keymap_pointer(w, e->event_x, e->event_y)) return;  /* an editor drag of a mark (keymap.c) */
             cursor_for(w, e->event_x, e->event_y);
             send_input(w, (e->state & (1u << 8)) ? EV_MOVE : EV_HOVER, e->event_x, e->event_y);
         }
@@ -174,6 +195,11 @@ void input_events(xcb_generic_event_t *ev)
         xcb_leave_notify_event_t *e = (void *)ev;
         struct window *w = window_for_window(e->event);
         if (w && pointer_focus == w) pointer_focus = NULL;
+    } else if (type == XCB_FOCUS_IN || type == XCB_FOCUS_OUT) {
+        xcb_focus_in_event_t *e = (void *)ev;
+        struct window *w = window_for_window(e->event);
+        if (type == XCB_FOCUS_IN) { if (w) keymap_enter(w); }
+        else if (keyboard_focus == w || !w) keymap_leave();  /* fingers lift */
     }
 }
 
