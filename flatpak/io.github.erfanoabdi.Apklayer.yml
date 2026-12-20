@@ -10,8 +10,9 @@ sdk-extensions:
   - org.freedesktop.Sdk.Extension.openjdk25
 command: apklayer-manager
 finish-args:
-  # windows: apklayer's shell and the manager are Wayland clients only
+  # windows: the shell has a Wayland and an X11 backend (picked by XDG_SESSION_TYPE); the manager is a Slint/winit client
   - --socket=wayland
+  - --socket=x11
   - --share=ipc
   # apps' internet, and `apklayer setup`'s downloads
   - --share=network

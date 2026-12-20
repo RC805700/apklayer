@@ -16,7 +16,7 @@ display = ":177"
 tmp = tempfile.mkdtemp(prefix="apklayer-x11-smoke-")
 rt = os.path.join(tmp, "rt")
 os.makedirs(os.path.join(rt, "apklayer"))
-env = dict(os.environ, DISPLAY=display, XDG_RUNTIME_DIR=rt)
+env = dict(os.environ, DISPLAY=display, XDG_RUNTIME_DIR=rt, APKLAYER_TEST_INPUT="1")
 xvfb = subprocess.Popen(["Xvfb", display, "-screen", "0", "1280x800x24", "-nolisten", "tcp"],
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
 sock_path = "/tmp/.X11-unix/X177"
@@ -66,6 +66,8 @@ try:
             d += c
         return t, d
 
+    seen = []
+
     def wait_for(want, timeout=2.0):
         while True:
             m = recv(timeout)
@@ -73,6 +75,7 @@ try:
                 return None
             if m[0] == want:
                 return m
+            seen.append(m[0])
 
     send(1, struct.pack("<i", os.getpid()) + b"smoke.app")
     send(15, struct.pack("<iii", 1, 1, 0))
@@ -97,6 +100,24 @@ try:
     send(7, struct.pack("<i", 1))
     if not wait_for(113):
         fail("no VSYNC")
+
+    def test_input(kind, a, b, c, text=b""):
+        payload = struct.pack("<4i", kind, a, b, c) + b"smoke.app\0" + text
+        send(11, payload)
+        m = wait_for(115)
+        if not m or struct.unpack("<i", m[1][:4])[0] != 0:
+            fail("test input %d refused" % kind)
+
+    test_input(0, 0, 0, 0)            # TEST_FOCUS
+    test_input(1, 30, 1, 0)           # TEST_KEY: evdev 30 = 'a' down
+    test_input(1, 30, 0, 0)           # 'a' up
+    test_input(3, 5, 5, 0)            # TEST_TOUCH down at 5,5
+    test_input(3, 5, 5, 2)            # move
+    test_input(3, 5, 5, 1)            # up
+    test_input(8, 0, 0, 0)            # TEST_CLOSE: CLOSE (103) goes to the app, then TEST_DONE
+    if 103 not in seen:
+        fail("no CLOSE after TEST_CLOSE")
+
     send(4, struct.pack("<i", 1))
     s.close()
 finally:

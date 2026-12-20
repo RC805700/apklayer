@@ -17,12 +17,6 @@ void gamepad_rumble(const int32_t *v, uint32_t len) { (void)v; (void)len; }
 void gamepad_pollfds(struct pollfd *p) { p->fd = -1; p->events = 0; }
 void gamepad_dispatch(struct pollfd *p) { (void)p; }
 
-void text_input_enable(struct window *w, int enable) { (void)w; (void)enable; }
-void text_input_surrounding(struct window *w, int cursor, int anchor, const char *text, size_t len)
-{ (void)w; (void)cursor; (void)anchor; (void)text; (void)len; }
-void maliit_surrounding(struct window *w, int cursor, int anchor, const char *text, size_t len)
-{ (void)w; (void)cursor; (void)anchor; (void)text; (void)len; }
-
 /* Message: {utf8 window title "\0" utf8 xdg-activation token or ""}. On X11 we
  * approximate xdg_activation_v1 with EWMH _NET_ACTIVE_WINDOW. */
 void activate_message(const uint8_t *p, uint32_t len)
@@ -48,10 +42,3 @@ void activate_message(const uint8_t *p, uint32_t len)
     }
 }
 
-/* The test harness injects through this message; the X11 backend acknowledges it
- * without injecting for now (the injection helpers are XI2 work). */
-void test_input(struct client *c, const uint8_t *p, uint32_t len)
-{
-    (void)p; (void)len;
-    send_msg(c, MSG_TEST_DONE, (int32_t[]){ 0 }, 1);
-}

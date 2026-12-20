@@ -1,7 +1,10 @@
 /* X11 window lifecycle and the CONFIGURE/STATE/CLOSE messages the app expects.
- * X11 has no per-surface scale or subsurfaces: windows are 1:1 pixels at scale 100,
- * the window manager owns the frame, and the app gets density 160 like a desktop. */
+ * X11 has no per-surface scale or subsurfaces: windows are 1:1 pixels at scale 100, the window manager
+ * owns the frame, and the navigation bar is always composed by the window's display owner (MSG_NAVBAR_LAYER,
+ * as on Lipstick), so the app is told its height as a bottom inset and the shell turns presses in that
+ * strip into Back. */
 #include "x11shell.h"
+#include <math.h>
 #include <xcb/xcb_icccm.h>
 #include <xcb/present.h>
 
@@ -33,13 +36,49 @@ void window_to_app(const struct window *w, int *x, int *y)
     (void)w; (void)x; (void)y;  /* no orientation on X11 */
 }
 
+/* The Android density bucket nearest the screen's real dpi (mobile.c's rule: a handheld panel gets its physical density,
+ * a monitor 160 * the UI scale). */
+int x11_display_density(void)
+{
+    int mw = output_mm_w, mh = output_mm_h;
+    if (const char *sim = getenv("APKLAYER_OUTPUT_MM")) sscanf(sim, "%dx%d", &mw, &mh);
+    double inches = mw >= 20 && mh >= 20 && output_w > 0 && output_h > 0 ? hypot(mw, mh) / 25.4 : 0;
+    if (inches < 3 || inches > 9.5) return 160 * output_scale / 100;  /* a desktop screen: the session's scale */
+    double dpi = hypot(output_w, output_h) / inches;
+    static const int dpis[] = { 120, 140, 160, 180, 200, 213, 220, 240, 260, 280, 300, 320, 340, 360, 400, 420, 440, 450, 480, 560, 600, 640 };
+    int best = dpis[0];
+    for (size_t i = 0; i < sizeof dpis / sizeof dpis[0]; i++) if (fabs(dpis[i] - dpi) < fabs(best - dpi)) best = dpis[i];
+    return best;
+}
+
+/* W_NAVBAR (mobile style, or a desktop window with the bar) and the bar's height in logical pixels: Android's 48 dp at the
+ * window's density (mobile.c metrics). The display owner composes the bar, so this is the inset the app lays out above. */
+int window_has_navbar(const struct window *w)
+{
+    int deskbar = !w->mobile && (w->navbar_pref == NB_ON || w->navbar_pref == NB_AUTO);
+    return (w->mobile || deskbar) && !w->nav_hidden;
+}
+
+void window_metrics(struct window *w)
+{
+    int dpi = x11_display_density();
+    int px = (48 * dpi + 80) / 160;
+    w->nav_h = window_has_navbar(w) ? px : 0;
+}
+
 void window_send_configure(struct window *w)
 {
-    int cw = w->client_w > 0 ? w->client_w : w->w;
-    int ch = w->client_h > 0 ? w->client_h : w->h;
-    int32_t v[10] = { w->id, cw, ch, 100, 160, w->nav_h, w->mobile, output_w, output_h, 0 };
+    /* The X window is in physical pixels; the app gets logical ones (as a Wayland app at that scale) and renders
+     * logical * scale pixels, which is the window's size. */
+    int pw = w->client_w > 0 ? w->client_w : w->w;
+    int ph = w->client_h > 0 ? w->client_h : w->h;
+    int scale = output_scale > 0 ? output_scale : 100;
+    int cw = pw * 100 / scale;
+    int ch = ph * 100 / scale;
+    window_metrics(w);
+    int32_t v[10] = { w->id, cw, ch, scale, x11_display_density(), w->nav_h, w->mobile, output_w * 100 / scale, output_h * 100 / scale, w->ime_px };
     w->shown_lw = cw;
-    w->w = cw; w->h = ch;
+    w->w = pw; w->h = ph;
     send_msg(W_TARGET(w), MSG_CONFIGURE, v, 10);
     send_msg(W_TARGET(w), MSG_DISPLAY, (int32_t[]){ output_refresh_mhz }, 1);
     w->configured = 1;
@@ -57,7 +96,7 @@ void window_close(struct window *w)
     window_destroy(w);
 }
 
-static void ewmh_state(xcb_window_t xwin, xcb_atom_t state, int on)
+void ewmh_state(xcb_window_t xwin, xcb_atom_t state, int on)
 {
     xcb_client_message_event_t ev = { 0 };
     ev.response_type = XCB_CLIENT_MESSAGE;
@@ -100,8 +139,36 @@ void window_request_size(struct window *w, int lw, int lh)
     xcb_flush(xc);
 }
 
-void window_nav_visible(struct window *w, int visible) { w->nav_hidden = !visible; }
-void window_nav_layer(struct window *w) { w->nav_layer = 1; }
+void window_nav_visible(struct window *w, int visible)
+{
+    w->nav_hidden = !visible;
+    if (w->configured) window_send_configure(w);
+}
+void window_nav_layer(struct window *w) { w->nav_layer = 1; }   /* every X11 window: the display composes the bar */
+
+/* The bottom strip of the content is the navigation bar's (touch.c/pointer.c's check against a remote bar). y and the
+ * window's size are physical pixels; nav_h is the logical inset the app was told. */
+int window_nav_strip(const struct window *w, int y)
+{
+    int scale = output_scale > 0 ? output_scale : 100;
+    int bar_px = w ? w->nav_h * scale / 100 : 0;
+    return w && window_has_navbar(w) && bar_px > 0 && y >= (w->client_h > 0 ? w->client_h : w->h) - bar_px;
+}
+
+/* A Back press from the bar (KEYMETA_NAVBAR: the host gives a haptic tick) or a mouse's back button. */
+void window_send_back(struct window *w, int from_navbar)
+{
+    if (!w) return;
+    int32_t meta = from_navbar ? KEYMETA_NAVBAR : 0;
+    send_msg(W_TARGET(w), MSG_KEY, (int32_t[]){ W_ID(w), 0, 4, 0, meta }, 5);   /* KEYCODE_BACK down */
+    send_msg(W_TARGET(w), MSG_KEY, (int32_t[]){ W_ID(w), 1, 4, 0, meta }, 5);   /* up */
+}
+
+void window_press_nav(struct window *w, int pressed)
+{
+    /* The bar is the display's; the pressed look would need new pixels from it (MSG_NAVBAR_PIXELS), so only the action follows. */
+    if (!pressed) window_send_back(w, 1);
+}
 void window_set_dark(struct window *w, int dark) { w->dark = dark; }
 
 void window_attach_input(struct client *c, int own_id, const char *title)
@@ -129,6 +196,7 @@ void window_destroy(struct window *w)
     if (!w->client) return;
     struct client *c = w->client;
     xcb_window_t xwin = w->xwin;
+    xi2_forget_window(w);
     if (xwin) {
         xcb_destroy_window(xc, xwin);
         if (pointer_focus == w) pointer_focus = NULL;
@@ -176,8 +244,8 @@ void window_create(struct client *c, int id, int width, int height, const char *
                         strlen(w->title), w->title);
     xcb_change_property(xc, XCB_PROP_MODE_REPLACE, w->xwin, atom_net_wm_name, atom_utf8, 8,
                         strlen(w->title), w->title);
-    const char *cls = "apklayer\0apklayer";
-    xcb_change_property(xc, XCB_PROP_MODE_REPLACE, w->xwin, XCB_ATOM_WM_CLASS, XCB_ATOM_STRING, 8, 17, cls);
+    static const char cls[] = "apklayer\0apklayer";   /* instance \0 class \0 */
+    xcb_change_property(xc, XCB_PROP_MODE_REPLACE, w->xwin, XCB_ATOM_WM_CLASS, XCB_ATOM_STRING, 8, sizeof cls - 1, cls);
     uint32_t pid = (uint32_t)c->pid;
     xcb_change_property(xc, XCB_PROP_MODE_REPLACE, w->xwin, atom_net_wm_pid, XCB_ATOM_CARDINAL, 32, 1, &pid);
     xcb_change_property(xc, XCB_PROP_MODE_REPLACE, w->xwin, atom_wm_delete, XCB_ATOM_ATOM, 32, 1, &atom_wm_delete);

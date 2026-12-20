@@ -15,7 +15,7 @@ struct window windows[MAX_WINDOWS];
 struct client clients[MAX_CLIENTS];
 struct window *pointer_focus, *keyboard_focus;
 uint32_t last_input_serial;
-int output_refresh_mhz = 60000, output_w, output_h;
+int output_refresh_mhz = 60000, output_w, output_h, output_mm_w, output_mm_h, output_scale = 100;
 int debug_input;
 void *text_mgr;   /* no zwp_text_input_v3 on X11 */
 int have_dri3, have_present, have_shm, have_randr;
@@ -24,21 +24,21 @@ uint8_t dri3_base, present_base;
 xcb_atom_t atom_wm_delete, atom_wm_name, atom_net_wm_name, atom_utf8,
            atom_net_wm_state, atom_net_wm_state_fullscreen, atom_net_wm_state_max_v,
            atom_net_wm_state_max_h, atom_net_active, atom_net_frame_extents,
-           atom_wm_class, atom_net_wm_window_type, atom_net_wm_pid,
+           atom_wm_class, atom_net_wm_window_type, atom_net_wm_pid, atom_net_moveresize,
            atom_clipboard, atom_primary, atom_targets, atom_string, atom_uri_list;
 
 static const char *atom_names[] = {
     "WM_DELETE_WINDOW", "WM_NAME", "_NET_WM_NAME", "UTF8_STRING",
     "_NET_WM_STATE", "_NET_WM_STATE_FULLSCREEN", "_NET_WM_STATE_MAXIMIZED_VERT",
     "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_ACTIVE_WINDOW", "_NET_FRAME_EXTENTS",
-    "WM_CLASS", "_NET_WM_WINDOW_TYPE", "_NET_WM_PID",
+    "WM_CLASS", "_NET_WM_WINDOW_TYPE", "_NET_WM_PID", "_NET_WM_MOVERESIZE",
     "CLIPBOARD", "PRIMARY", "TARGETS", "STRING", "text/uri-list"
 };
 static xcb_atom_t *atom_vars[] = {
     &atom_wm_delete, &atom_wm_name, &atom_net_wm_name, &atom_utf8,
     &atom_net_wm_state, &atom_net_wm_state_fullscreen, &atom_net_wm_state_max_v,
     &atom_net_wm_state_max_h, &atom_net_active, &atom_net_frame_extents,
-    &atom_wm_class, &atom_net_wm_window_type, &atom_net_wm_pid,
+    &atom_wm_class, &atom_net_wm_window_type, &atom_net_wm_pid, &atom_net_moveresize,
     &atom_clipboard, &atom_primary, &atom_targets, &atom_string, &atom_uri_list
 };
 
@@ -51,6 +51,9 @@ static void intern_atoms(void)
         if (r) *atom_vars[i] = r->atom;
         free(r);
     }
+    xcb_intern_atom_reply_t *r = xcb_intern_atom_reply(xc, xcb_intern_atom(xc, 0, 16, "RESOURCE_MANAGER"), NULL);
+    atom_resource_manager = r ? r->atom : XCB_ATOM_STRING;
+    free(r);
 }
 
 static xcb_extension_t *exts[] = { &xcb_dri3_id, &xcb_present_id, &xcb_shm_id, &xcb_randr_id, &xcb_xfixes_id };
@@ -72,6 +75,8 @@ static void read_refresh(void)
 {
     output_w = screen->width_in_pixels;
     output_h = screen->height_in_pixels;
+    output_mm_w = screen->width_in_millimeters;
+    output_mm_h = screen->height_in_millimeters;
     if (!have_randr) return;
     xcb_randr_get_screen_resources_reply_t *r = xcb_randr_get_screen_resources_reply(xc,
         xcb_randr_get_screen_resources(xc, root_window), NULL);
@@ -85,6 +90,31 @@ static void read_refresh(void)
         }
     if (best > 0) output_refresh_mhz = (int)(best * 1000);
     free(r);
+}
+
+/* The desktop's UI scale from the X resource Xft.dpi (a HiDPI session sets it, typically 192 for 200 %): the X11
+ * equivalent of the Wayland compositor's scale. Read at start and again when the XSettings daemon changes it. */
+xcb_atom_t atom_resource_manager;
+void read_ui_scale(void)
+{
+    xcb_get_property_cookie_t q = xcb_get_property(xc, 0, root_window, atom_resource_manager, XCB_ATOM_STRING, 0, 65536 / 4);
+    xcb_get_property_reply_t *r = xcb_get_property_reply(xc, q, NULL);
+    int scale = 100;
+    if (r && xcb_get_property_value_length(r) > 0) {
+        char *text = strndup(xcb_get_property_value(r), (size_t)xcb_get_property_value_length(r));
+        char *dpi = text ? strstr(text, "Xft.dpi:") : NULL;
+        double v = dpi ? atof(dpi + 8) : 0;
+        if (v >= 72) scale = (int)(v * 100 / 96 + 0.5);
+        free(text);
+    }
+    free(r);
+    if (scale < 100) scale = 100;
+    if (scale > 400) scale = 400;
+    if (scale == output_scale) return;
+    output_scale = scale;
+    fprintf(stderr, "[x11-shell] UI scale %d%% (Xft.dpi)\n", scale);
+    for (int i = 0; i < MAX_WINDOWS; i++)
+        if (windows[i].client && windows[i].configured) window_send_configure(&windows[i]);
 }
 
 static int listen_socket(const char *path)
@@ -132,6 +162,9 @@ static void window_event(xcb_generic_event_t *ev)
         xcb_map_notify_event_t *e = (void *)ev;
         struct window *w = window_for_window(e->event);
         if (w) window_send_configure(w);
+    } else if (type == XCB_PROPERTY_NOTIFY) {
+        xcb_property_notify_event_t *e = (void *)ev;
+        if (e->window == root_window && e->atom == atom_resource_manager) read_ui_scale();   /* the XSettings daemon changed Xft.dpi */
     }
 }
 
@@ -157,19 +190,30 @@ int main(int argc, char **argv)
     screen = xcb_get_setup(xc) ? xcb_setup_roots_iterator(xcb_get_setup(xc)).data : NULL;
     if (!screen) { fprintf(stderr, "[x11-shell] no screen\n"); return 1; }
     root_window = screen->root;
+    { uint32_t mask = XCB_EVENT_MASK_PROPERTY_CHANGE; xcb_change_window_attributes(xc, root_window, XCB_CW_EVENT_MASK, &mask); }  /* Xft.dpi changes */
     intern_atoms();
     init_extensions();
     read_refresh();
+    read_ui_scale();
     if (query_display) {
-        printf("density 160\nmobile 0\noutput %dx%d px 0x0 mm scale 100%%\n", output_w, output_h);
+        printf("density %d\nmobile 0\noutput %dx%d px %dx%d mm scale %d%%\n",
+               x11_display_density(), output_w, output_h, output_mm_w, output_mm_h, output_scale);
         return 0;
     }
     if (argc == 2 && !strcmp(argv[1], "--compositor-gpu")) {
-        /* DRI3 has no "main device" query; report the render node the X server uses via libdrm. */
-        printf("x11\n"); return 0;
+        /* No dmabuf feedback on X11: the GPU behind the server is not queryable through the protocol, so report the
+         * first DRM render node the desktop exposes (cli/gpus.cpp resolves the path through /sys/class/drm). */
+        for (int minor = 128; minor < 256; minor++) {
+            char path[32];
+            snprintf(path, sizeof path, "/dev/dri/renderD%d", minor);
+            if (access(path, F_OK) == 0) { printf("%s\n", path); return 0; }
+        }
+        return 0;
     }
 
     input_init();
+    xi2_init();
+    cursor_init();
     clipboard_init();
     gamepad_init();
     vsync_init();
@@ -186,13 +230,14 @@ int main(int argc, char **argv)
 
     int xfd = xcb_get_file_descriptor(xc);
     for (;;) {
-        struct pollfd pfd[2 + CLIPBOARD_FDS + GAMEPAD_FDS + MAX_CLIENTS];
-        struct client *who[2 + CLIPBOARD_FDS + GAMEPAD_FDS + MAX_CLIENTS];
+        struct pollfd pfd[2 + CLIPBOARD_FDS + IME_FDS + GAMEPAD_FDS + MAX_CLIENTS];
+        struct client *who[2 + CLIPBOARD_FDS + IME_FDS + GAMEPAD_FDS + MAX_CLIENTS];
         int n = 0;
         xcb_flush(xc);
         pfd[n++] = (struct pollfd){ .fd = xfd, .events = POLLIN };
         pfd[n++] = (struct pollfd){ .fd = lfd, .events = POLLIN };
         clipboard_pollfds(pfd + n); n += CLIPBOARD_FDS;
+        int ime_timeout = ime_pollfds(pfd + n); n += IME_FDS;
         gamepad_pollfds(pfd + n);  n += GAMEPAD_FDS;
         int cbase = n;
         for (int i = 0; i < MAX_CLIENTS; i++) {
@@ -201,6 +246,7 @@ int main(int argc, char **argv)
             pfd[n++] = (struct pollfd){ .fd = clients[i].fd, .events = (short)(POLLIN | (clients[i].pend_len ? POLLOUT : 0)) };
         }
         int timeout = vsync_timeout();
+        if (ime_timeout >= 0 && (timeout < 0 || ime_timeout < timeout)) timeout = ime_timeout;
         display_refresh_poll();
         if (poll(pfd, (nfds_t)n, timeout) < 0 && errno != EINTR) break;
 
@@ -212,6 +258,8 @@ int main(int argc, char **argv)
                     xcb_generic_error_t *er = (void *)ev;
                     fprintf(stderr, "[x11-shell] X error %u (opcode %u/%u, resource %u)\n",
                             er->error_code, er->major_code, er->minor_code, er->resource_id);
+                } else if (xi2_event(t)) {
+                    xi2_events(ev, t);
                 } else if (t == present_base + XCB_PRESENT_COMPLETE_NOTIFY) {
                     if (getenv("APKLAYER_DEBUG_INPUT")) fprintf(stderr, "[x11-shell] present complete serial %u of %u\n",
                         ((xcb_present_complete_notify_event_t *)ev)->serial, ((xcb_present_complete_notify_event_t *)ev)->window);
@@ -243,7 +291,8 @@ int main(int argc, char **argv)
             else if (cfd >= 0) close(cfd);
         }
         clipboard_dispatch(pfd + 2);
-        gamepad_dispatch(pfd + 2 + CLIPBOARD_FDS);
+        ime_dispatch(pfd + 2 + CLIPBOARD_FDS);
+        gamepad_dispatch(pfd + 2 + CLIPBOARD_FDS + IME_FDS);
         vsync_due();
         for (int i = cbase; i < n; i++) {
             if (who[i]->fd >= 0 && (pfd[i].revents & POLLOUT)) client_flush(who[i]);

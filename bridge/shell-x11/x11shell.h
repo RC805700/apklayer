@@ -48,6 +48,7 @@ enum { MSG_HELLO = 1, MSG_WINDOW_CREATE, MSG_FRAME, MSG_WINDOW_DESTROY,
 #define MSG_PAD_EVENT 120
 #define MSG_POINTER_CAPTURE 20
 #define MSG_MOUSE 121
+enum { MOUSE_MOTION = 0, MOUSE_BUTTON = 1, MOUSE_CAPTURE_LOST = 2 };
 #define MSG_PAD_RUMBLE 19
 #define MSG_GAMEMODE 22
 #define MSG_ACTIVATE 12
@@ -56,6 +57,7 @@ enum { MSG_HELLO = 1, MSG_WINDOW_CREATE, MSG_FRAME, MSG_WINDOW_DESTROY,
 #define MSG_CLIPBOARD_SET_RICH 60
 #define MSG_CLIPBOARD_RICH 130
 enum { EV_DOWN = 0, EV_UP = 1, EV_MOVE = 2, EV_HOVER = 3, EV_SECONDARY = 4, EV_KEY = 100 };
+#define KEYMETA_NAVBAR 0x40000000  /* MSG_KEY meta bit: the Back key is a navigation bar press (the host gives a haptic tick) */
 enum { WM_AUTO = 0, WM_DESKTOP = 1, WM_MOBILE = 2 };
 enum { NB_AUTO = 0, NB_ON = 1, NB_OFF = 2 };
 enum { TEST_FOCUS, TEST_KEY, TEST_POINTER, TEST_TOUCH, TEST_TEXT, TEST_RESIZE, TEST_SCALE, TEST_MAXIMIZE, TEST_CLOSE, TEST_IME, TEST_OUTPUT, TEST_LAYOUT, TEST_WHEEL, TEST_PEN, TEST_SUSPEND, TEST_OVERLAY };
@@ -64,6 +66,7 @@ enum { TEST_FOCUS, TEST_KEY, TEST_POINTER, TEST_TOUCH, TEST_TEXT, TEST_RESIZE, T
 #define CLIENT_MAX_FDS 16
 #define DBUF_MAX 8
 #define CLIPBOARD_FDS 2         /* one selection pipe pair */
+#define IME_FDS 4               /* the Maliit D-Bus main context */
 #define GAMEPAD_FDS 1
 
 struct client {
@@ -108,6 +111,7 @@ struct window {
     int nav_hidden, nav_h, nav_layer;
     int input_type, ime_options;
     int text_input_enabled;
+    int ime_px;                /* app pixels the on-screen keyboard covers (CONFIGURE's keyboard field) */
     int dark;
     int filter, neural, fast, sharpl, framegen, fg_said;
     int proxy_id;
@@ -142,7 +146,10 @@ extern struct client clients[MAX_CLIENTS];
 extern struct window *pointer_focus, *keyboard_focus;
 extern uint32_t last_input_serial;
 extern int output_refresh_mhz;
-extern int output_w, output_h;
+extern int output_w, output_h, output_mm_w, output_mm_h;  /* the screen's mode and physical size (RandR/screen) */
+extern int output_scale;   /* percent from Xft.dpi (the session's UI scale), 100 without one */
+extern xcb_atom_t atom_resource_manager;
+void read_ui_scale(void);
 extern int debug_input;
 extern void *text_mgr;              /* no text-input-v3 on X11: always NULL in this backend */
 extern int have_dri3, have_present, have_shm, have_randr;
@@ -150,7 +157,7 @@ extern uint8_t dri3_base, present_base;
 extern xcb_atom_t atom_wm_delete, atom_wm_name, atom_net_wm_name, atom_utf8,
                  atom_net_wm_state, atom_net_wm_state_fullscreen, atom_net_wm_state_max_v,
                  atom_net_wm_state_max_h, atom_net_active, atom_net_frame_extents,
-                 atom_wm_class, atom_net_wm_window_type, atom_net_wm_pid,
+                 atom_wm_class, atom_net_wm_window_type, atom_net_wm_pid, atom_net_moveresize,
                  atom_clipboard, atom_primary, atom_targets, atom_string, atom_uri_list;
 
 /* ---- functions shared with ../shell/client.c ---- */
@@ -179,6 +186,13 @@ void window_nav_layer(struct window *w);
 void window_set_fullscreen(struct window *w, int on);
 void window_set_dark(struct window *w, int dark);
 void window_send_configure(struct window *w);
+int x11_display_density(void);
+int window_has_navbar(const struct window *w);
+void window_metrics(struct window *w);
+int window_nav_strip(const struct window *w, int y);   /* y is in the navigation bar strip */
+void window_send_back(struct window *w, int from_navbar);
+void window_press_nav(struct window *w, int pressed);
+void ewmh_state(xcb_window_t xwin, xcb_atom_t state, int on);
 void window_to_app(const struct window *w, int *x, int *y);
 void window_close(struct window *w);
 void window_focus(struct window *w, int focused);
@@ -187,7 +201,14 @@ void present_complete(uint32_t serial, uint64_t ust);
 
 void input_init(void);
 void input_events(xcb_generic_event_t *ev);
+void xi2_init(void);
+int xi2_event(uint8_t type);
+void xi2_events(xcb_generic_event_t *ev, uint8_t type);
+void xi2_forget_window(struct window *w);
 void pointerlock_set(struct window *w, int on);
+void cursor_init(void);
+void cursor_for(struct window *w, int x, int y);
+void cursor_text(struct window *w);
 void keyboard_inject_focus(struct window *w);
 
 void vsync_init(void);
@@ -218,6 +239,10 @@ void gamepad_dispatch(struct pollfd *p);
 void text_input_enable(struct window *w, int enable);
 void text_input_surrounding(struct window *w, int cursor, int anchor, const char *text, size_t len);
 void maliit_surrounding(struct window *w, int cursor, int anchor, const char *text, size_t len);
+int ime_pollfds(struct pollfd *p);
+void ime_dispatch(struct pollfd *p);
+void text_input_send(struct window *w, int before, int after, const char *commit, const char *preedit);
+int ime_inject(struct window *w, const char *text, int preedit);
 void activate_message(const uint8_t *p, uint32_t len);
 void test_input(struct client *c, const uint8_t *p, uint32_t len);
 long long now_ms(void);

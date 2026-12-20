@@ -23,6 +23,8 @@ mkdir -p "$AL"
 sudo apt install build-essential meson ninja-build pkg-config git python3 curl zip unzip binutils \
     openjdk-25-jdk \
     libwayland-dev wayland-protocols libxkbcommon-dev libcairo2-dev libpng-dev \
+    libxcb1-dev libxcb-image0-dev libxcb-icccm4-dev libxcb-keysyms1-dev libxcb-dri3-dev libxcb-present-dev \
+    libxcb-randr0-dev libxcb-shm0-dev libxcb-xfixes0-dev libxcb-xinput-dev libxcb-cursor-dev \
     libdrm-dev libgbm-dev libegl-dev libgles-dev mesa-utils \
     libpipewire-0.3-dev libpulse-dev libglib2.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
     gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav \

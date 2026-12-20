@@ -1,0 +1,212 @@
+/* XInput2 input parity with the Wayland shell's touch.c, tablet.c and pointerlock.c:
+ * multi-touch (MSG_TOUCH), pen/tablet valuators (MSG_TABLET) and captured mouse
+ * motion/buttons (MSG_MOUSE). XI2 has no tool lifecycle protocol like zwp_tablet_v2,
+ * so a device with pressure valuators is treated as a stylus. */
+#include "x11shell.h"
+#include <xcb/xinput.h>
+#include <xcb/xfixes.h>
+#include <math.h>
+
+enum { A_DOWN = 0, A_UP = 1, A_MOVE = 2, A_HOVER_MOVE = 7, A_HOVER_ENTER = 9, A_HOVER_EXIT = 10 };
+enum { T_STYLUS = 2, T_ERASER = 4 };
+#define BTN_STYLUS 0x14b
+#define BTN_STYLUS2 0x14c
+
+static uint8_t xi_base;
+static int have_xi;
+
+struct touchpt { int id; struct window *w; };
+static struct touchpt touches[16];
+
+struct pen {
+    uint16_t id;
+    struct window *w;
+    int type, down, in, dirty, buttons;
+    int x, y, pressure, distance, slider;
+    double tilt_x, tilt_y, rot;
+};
+static struct pen pens[8];
+
+static struct window *mouse_wanted;
+static int mouse_active;
+
+static double fp1616(int32_t v) { return v / 65536.0; }
+static double fp3232(const xcb_input_fp3232_t *v) { return v->integral + (double)v->frac / 4294967296.0; }
+
+void xi2_init(void)
+{
+    const xcb_query_extension_reply_t *r = xcb_get_extension_data(xc, &xcb_input_id);
+    if (!r || !r->present) return;
+    have_xi = 1;
+    xi_base = r->first_event;
+    struct { xcb_input_event_mask_t h; uint32_t mask; } m;
+    m.h.deviceid = XCB_INPUT_DEVICE_ALL;
+    m.h.mask_len = 1;
+    m.mask = XCB_INPUT_XI_EVENT_MASK_TOUCH_BEGIN | XCB_INPUT_XI_EVENT_MASK_TOUCH_UPDATE |
+             XCB_INPUT_XI_EVENT_MASK_TOUCH_END | XCB_INPUT_XI_EVENT_MASK_BUTTON_PRESS |
+             XCB_INPUT_XI_EVENT_MASK_BUTTON_RELEASE | XCB_INPUT_XI_EVENT_MASK_MOTION |
+             XCB_INPUT_XI_EVENT_MASK_RAW_MOTION;
+    xcb_input_xi_select_events(xc, root_window, 1, &m.h);
+    xcb_flush(xc);
+    fprintf(stderr, "[x11-shell] XInput2 ready (events at %u)\n", xi_base);
+}
+
+int xi2_event(uint8_t type) { return have_xi && type >= xi_base && type < xi_base + 128; }
+
+static void send_touch(int action, int id, int x, int y)
+{
+    struct window *w = NULL;
+    for (unsigned i = 0; i < sizeof touches / sizeof *touches; i++)
+        if (touches[i].id == id) { w = touches[i].w; break; }
+    if (!w) return;
+    int ax = x, ay = y;
+    window_to_app(w, &ax, &ay);
+    send_msg(W_TARGET(w), MSG_TOUCH, (int32_t[]){ W_ID(w), action, id, window_px(w, ax), window_px(w, ay) }, 5);
+}
+
+static void pen_emit(struct pen *p, int action)
+{
+    if (!p->w || !p->dirty) return;
+    int x = p->x, y = p->y;
+    window_to_app(p->w, &x, &y);
+    int32_t v[13] = { W_ID(p->w), action, window_px(p->w, x), window_px(p->w, y), p->type, p->buttons,
+        p->pressure * 10000 / 65535, p->distance * 10000 / 65535,
+        (int32_t)(p->tilt_x * 100), (int32_t)(p->tilt_y * 100), (int32_t)(p->rot * 100), p->slider, 0 };
+    send_msg(W_TARGET(p->w), MSG_TABLET, v, 13);
+    p->dirty = 0;
+}
+
+static struct pen *pen_for(uint16_t id)
+{
+    for (unsigned i = 0; i < sizeof pens / sizeof *pens; i++)
+        if (pens[i].id == id) return &pens[i];
+    for (unsigned i = 0; i < sizeof pens / sizeof *pens; i++)
+        if (!pens[i].id) { pens[i].id = id; pens[i].type = T_STYLUS; return &pens[i]; }
+    return NULL;
+}
+
+/* XI2 devices with pressure valuators are pens. The event's axis values follow the
+ * device's valuator numbering: x, y, then pressure/distance/tilt/rotation as present. */
+static void pen_axis(struct pen *p, const xcb_input_fp3232_t *ax, int n, struct window *w)
+{
+    if (n > 0) p->x = (int)fp3232(&ax[0]);
+    if (n > 1) p->y = (int)fp3232(&ax[1]);
+    if (n > 2) p->pressure = (int)(fmax(0, fmin(1, fp3232(&ax[2]))) * 65535);
+    if (n > 3) p->distance = (int)(fmax(0, fmin(1, fp3232(&ax[3]))) * 65535);
+    if (n > 4) p->tilt_x = fp3232(&ax[4]);
+    if (n > 5) p->tilt_y = fp3232(&ax[5]);
+    if (n > 6) p->rot = fp3232(&ax[6]);
+    p->dirty = 1;
+    (void)w;
+}
+
+static void send_mouse(int kind, int a, int b, int x, int y)
+{
+    if (!mouse_wanted) return;
+    send_msg(W_TARGET(mouse_wanted), MSG_MOUSE, (int32_t[]){ W_ID(mouse_wanted), kind, a, b, x, y }, 6);
+}
+
+void pointerlock_set(struct window *w, int on)
+{
+    if (!on) {
+        if (mouse_wanted == w || !w) {
+            if (mouse_active) xcb_ungrab_pointer(xc, XCB_CURRENT_TIME);
+            xcb_xfixes_show_cursor(xc, root_window);
+            mouse_wanted = NULL; mouse_active = 0;
+            xcb_flush(xc);
+        }
+        return;
+    }
+    if (mouse_wanted == w) return;
+    pointerlock_set(NULL, 0);
+    mouse_wanted = w;
+    xcb_grab_pointer_cookie_t g = xcb_grab_pointer(xc, 0, w->xwin, 0, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC,
+                                                   w->xwin, XCB_NONE, XCB_CURRENT_TIME);
+    xcb_grab_pointer_reply_t *r = xcb_grab_pointer_reply(xc, g, NULL);
+    mouse_active = r && r->status == XCB_GRAB_STATUS_SUCCESS;
+    free(r);
+    if (!mouse_active) {
+        fprintf(stderr, "[x11-shell] pointer capture refused by the X server\n");
+        send_mouse(MOUSE_CAPTURE_LOST, 0, 0, 0, 0);
+        mouse_wanted = NULL;
+        return;
+    }
+    xcb_xfixes_hide_cursor(xc, root_window);
+    xcb_flush(xc);
+    if (debug_input) fprintf(stderr, "[x11-shell] pointer captured for '%s'\n", w->title);
+}
+
+static int nav_touch;   /* finger id on the navigation strip (the bar's, not the app's) */
+
+void xi2_events(xcb_generic_event_t *ev, uint8_t type)
+{
+    uint16_t et = type - xi_base;
+    if (et == XCB_INPUT_TOUCH_BEGIN || et == XCB_INPUT_TOUCH_UPDATE || et == XCB_INPUT_TOUCH_END) {
+        xcb_input_touch_begin_event_t *e = (void *)ev;
+        int id = (int)e->detail;
+        struct window *w = window_for_window(e->event);
+        int y = (int)fp1616(e->event_y);
+        if (et == XCB_INPUT_TOUCH_BEGIN) {
+            if (w) { keyboard_focus = w; pointer_focus = w; }
+            if (w && !nav_touch && window_nav_strip(w, y)) { nav_touch = id; return; }   /* the display-composed bar takes it */
+            for (unsigned i = 0; i < sizeof touches / sizeof *touches; i++)
+                if (!touches[i].id) { touches[i] = (struct touchpt){ id, w }; break; }
+            send_touch(0, id, (int)fp1616(e->event_x), y);
+        } else if (et == XCB_INPUT_TOUCH_UPDATE) {
+            if (id == nav_touch) return;
+            send_touch(2, id, (int)fp1616(e->event_x), y);
+        } else {
+            if (id == nav_touch) {
+                nav_touch = 0;
+                if (w && window_nav_strip(w, y)) window_press_nav(w, 0);   /* a release over the bar is Back */
+            } else send_touch(1, id, 0, 0);
+            for (unsigned i = 0; i < sizeof touches / sizeof *touches; i++)
+                if (touches[i].id == id) touches[i].id = 0;
+        }
+        return;
+    }
+    if (et == XCB_INPUT_RAW_MOTION) {
+        xcb_input_raw_button_press_event_t *e = (void *)ev;
+        xcb_input_fp3232_t *ax = xcb_input_raw_button_press_axisvalues_raw(e);
+        int n = xcb_input_raw_button_press_axisvalues_raw_length(e);
+        if (mouse_active && n >= 2) {
+            int dx = (int)(fp3232(&ax[0]) * 100), dy = (int)(fp3232(&ax[1]) * 100);
+            send_mouse(MOUSE_MOTION, dx, dy, 0, 0);
+        }
+        return;
+    }
+    if (et == XCB_INPUT_BUTTON_PRESS || et == XCB_INPUT_BUTTON_RELEASE || et == XCB_INPUT_MOTION) {
+        xcb_input_button_press_event_t *e = (void *)ev;
+        struct pen *p = pen_for(e->sourceid);
+        if (!p) return;
+        xcb_input_fp3232_t *ax = xcb_input_button_press_axisvalues(e);
+        int n = xcb_input_button_press_axisvalues_length(e);
+        struct window *w = window_for_window(e->event);
+        if (et == XCB_INPUT_MOTION) {
+            pen_axis(p, ax, n, w);
+            p->w = w;
+            if (w && !p->in) { p->in = 1; pen_emit(p, A_HOVER_ENTER); }
+            else pen_emit(p, p->down ? A_MOVE : A_HOVER_MOVE);
+        } else if (et == XCB_INPUT_BUTTON_PRESS) {
+            pen_axis(p, ax, n, w);
+            p->w = w;
+            if (e->detail == BTN_STYLUS2) p->buttons |= 64;
+            if (p->pressure > 0 || e->detail == 1) { p->down = 1; pen_emit(p, A_DOWN); }
+            else pen_emit(p, A_MOVE);
+        } else {
+            if (e->detail == BTN_STYLUS2) p->buttons &= ~64;
+            p->down = 0;
+            pen_emit(p, A_UP);
+        }
+        return;
+    }
+}
+
+void xi2_forget_window(struct window *w)
+{
+    for (unsigned i = 0; i < sizeof touches / sizeof *touches; i++)
+        if (touches[i].w == w) touches[i].id = 0;
+    for (unsigned i = 0; i < sizeof pens / sizeof *pens; i++)
+        if (pens[i].w == w) { pens[i].w = NULL; pens[i].down = 0; pens[i].in = 0; }
+    if (mouse_wanted == w) pointerlock_set(NULL, 0);
+}

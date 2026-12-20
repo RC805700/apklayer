@@ -75,13 +75,46 @@ static void key_event(struct window *w, xcb_key_press_event_t *e, int down)
     last_input_serial++;
 }
 
+/* EWMH _NET_WM_MOVERESIZE: the window manager moves or resizes the window (edges, Alt+drag). */
+static void moveresize(struct window *w, int x_root, int y_root, int direction, uint32_t button)
+{
+    xcb_client_message_event_t ev = { 0 };
+    ev.response_type = XCB_CLIENT_MESSAGE;
+    ev.format = 32;
+    ev.window = w->xwin;
+    ev.type = atom_net_moveresize;
+    ev.data.data32[0] = (uint32_t)x_root;
+    ev.data.data32[1] = (uint32_t)y_root;
+    ev.data.data32[2] = (uint32_t)direction;   /* 8 move; 0 top-left .. 7 bottom-right resize */
+    ev.data.data32[3] = button;
+    ev.data.data32[4] = 1;                     /* source: application */
+    xcb_send_event(xc, 0, root_window, XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY, (const char *)&ev);
+    xcb_flush(xc);
+}
+
+static int resize_direction(const struct window *w, int x, int y)
+{
+    if (!w || w->mobile || w->fullscreen) return -1;
+    const int edge = 8;
+    int left = x < edge, right = x > w->client_w - edge, top = y < edge, bottom = y > w->client_h - edge;
+    if (top && left) return 0;
+    if (top) return top && right ? 2 : 1;
+    if (bottom) return left ? 6 : right ? 4 : 5;
+    if (left) return 3;
+    if (right) return 7;
+    return -1;
+}
+
+/* A press in the navigation strip on button 1: the bar takes it, and releasing there is Back. */
+static struct window *nav_pressed;
+
 static void button_event(struct window *w, xcb_button_press_event_t *e, int down)
 {
     int x = e->event_x, y = e->event_y;
     uint32_t b = e->detail;
     int32_t v[6];
     if (b == 4 || b == 5 || b == 6 || b == 7) {
-        if (!down) return;
+        if (!down || window_nav_strip(w, y)) return;
         int vertical = b <= 5;
         int dir = (b == 4 || b == 6) ? 1 : -1;
         v[0] = W_ID(w); v[1] = x; v[2] = y;
@@ -90,6 +123,20 @@ static void button_event(struct window *w, xcb_button_press_event_t *e, int down
         v[5] = (int32_t)meta(e->state);
         send_msg(W_TARGET(w), MSG_SCROLL, v, 6);
         return;
+    }
+    if (b == 8 || b == 9) {  /* the mouse's back/side button is Android's Back */
+        if (down) window_send_back(w, 0);
+        return;
+    }
+    if (b == 1 && window_nav_strip(w, y)) {
+        if (down) nav_pressed = w;
+        else if (nav_pressed) { window_press_nav(nav_pressed, 0); nav_pressed = NULL; }
+        return;
+    }
+    if (b == 1 && down) {
+        int dir = resize_direction(w, x, y);
+        if (dir >= 0) { moveresize(w, e->root_x, e->root_y, dir, b); return; }
+        if (meta(e->state) & 2) { moveresize(w, e->root_x, e->root_y, 8, b); return; }   /* Alt+drag moves */
     }
     if (b == 3) send_input(w, EV_SECONDARY, x, y);
     else send_input(w, down ? EV_DOWN : EV_UP, x, y);
@@ -115,11 +162,14 @@ void input_events(xcb_generic_event_t *ev)
     } else if (type == XCB_MOTION_NOTIFY) {
         xcb_motion_notify_event_t *e = (void *)ev;
         struct window *w = window_for_window(e->event);
-        if (w) send_input(w, (e->state & (1u << 8)) ? EV_MOVE : EV_HOVER, e->event_x, e->event_y);
+        if (w) {
+            cursor_for(w, e->event_x, e->event_y);
+            send_input(w, (e->state & (1u << 8)) ? EV_MOVE : EV_HOVER, e->event_x, e->event_y);
+        }
     } else if (type == XCB_ENTER_NOTIFY) {
         xcb_enter_notify_event_t *e = (void *)ev;
         struct window *w = window_for_window(e->event);
-        if (w) { pointer_focus = w; send_input(w, EV_HOVER, e->event_x, e->event_y); }
+        if (w) { pointer_focus = w; cursor_for(w, e->event_x, e->event_y); send_input(w, EV_HOVER, e->event_x, e->event_y); }
     } else if (type == XCB_LEAVE_NOTIFY) {
         xcb_leave_notify_event_t *e = (void *)ev;
         struct window *w = window_for_window(e->event);
@@ -127,5 +177,4 @@ void input_events(xcb_generic_event_t *ev)
     }
 }
 
-void pointerlock_set(struct window *w, int on) { (void)w; (void)on; }
 void keyboard_inject_focus(struct window *w) { (void)w; }
