@@ -138,7 +138,7 @@ void pointerlock_set(struct window *w, int on)
     if (debug_input) fprintf(stderr, "[x11-shell] pointer captured for '%s'\n", w->title);
 }
 
-static int nav_touch;   /* finger id on the navigation strip (the bar's, not the app's) */
+static int nav_finger;   /* finger id on the navigation strip (the bar's, not the app's) */
 
 void xi2_events(xcb_generic_event_t *ev, uint8_t type)
 {
@@ -150,17 +150,17 @@ void xi2_events(xcb_generic_event_t *ev, uint8_t type)
         int y = (int)fp1616(e->event_y);
         if (et == XCB_INPUT_TOUCH_BEGIN) {
             if (w) { keyboard_focus = w; pointer_focus = w; }
-            if (w && !nav_touch && window_nav_strip(w, y)) { nav_touch = id; return; }   /* the display-composed bar takes it */
+            if (w && nav_finger == 0 && window_nav_strip(w, y)) { nav_finger = id; nav_touch(w, 1, 1); return; }   /* the display-composed bar takes it */
             for (unsigned i = 0; i < sizeof touches / sizeof *touches; i++)
                 if (!touches[i].id) { touches[i] = (struct touchpt){ id, w }; break; }
             send_touch(0, id, (int)fp1616(e->event_x), y);
         } else if (et == XCB_INPUT_TOUCH_UPDATE) {
-            if (id == nav_touch) return;
+            if (id == nav_finger) return;
             send_touch(2, id, (int)fp1616(e->event_x), y);
         } else {
-            if (id == nav_touch) {
-                nav_touch = 0;
-                if (w && window_nav_strip(w, y)) window_press_nav(w, 0);   /* a release over the bar is Back */
+            if (id == nav_finger) {
+                nav_finger = 0;
+                nav_touch(w, 0, w && window_nav_strip(w, y));   /* a release over the bar is Back */
             } else send_touch(1, id, 0, 0);
             for (unsigned i = 0; i < sizeof touches / sizeof *touches; i++)
                 if (touches[i].id == id) touches[i].id = 0;

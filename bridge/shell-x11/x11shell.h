@@ -100,6 +100,14 @@ struct dbuf {
 struct fgwin;    /* frame generation's state (bridge/shell/framegen.c) */
 struct fgc_cb;   /* a refresh callback (framecb_x11.c) */
 
+/* The navigation bar the shell draws for the display owner (nav.c): the memfd of its pixels and what it shows. */
+struct x11nav {
+    int fd;
+    void *map;
+    size_t len;
+    int lw, lh, scale, dark, pressed, shown;
+};
+
 struct window {
     struct client *client;
     int id, w, h;               /* w,h: pixels of the shown buffer */
@@ -142,6 +150,7 @@ struct window {
     int32_t pending_ddamage[4];
     void *sharp;                /* the render filter's state (sharpen_win_x11.c) */
     struct fgwin *fg;           /* frame generation's state (bridge/shell/framegen.c) */
+    struct x11nav nav;          /* the navigation bar's pixels for the display owner (nav.c) */
 };
 
 #define W_TARGET(w) ((w)->proxy ? (w)->proxy : (w)->client)
@@ -219,6 +228,10 @@ void keymap_overlay_forget(struct window *w);
 int window_has_navbar(const struct window *w);
 void window_metrics(struct window *w);
 int window_nav_strip(const struct window *w, int y);   /* y is in the navigation bar strip */
+void nav_update(struct window *w);                     /* nav.c: draw and send the bar, or hide it */
+void nav_press(struct window *w, int x, int pressed);
+void nav_touch(struct window *w, int down, int inside);
+void nav_destroy(struct window *w);
 void window_send_back(struct window *w, int from_navbar);
 void window_press_nav(struct window *w, int pressed);
 void ewmh_state(xcb_window_t xwin, xcb_atom_t state, int on);
@@ -258,6 +271,7 @@ int fgwin_picture(struct window *w, int slot, int fresh, int ow, int oh);
 void fgwin_poll(struct window *w);
 int fgwin_busy(struct window *w);
 int fgwin_upscales(const struct window *w);
+int fgwin_frame(struct window *w, int buf);   /* 1: frame generation took the frame */
 void framecb_timeout(int *timeout);   /* framecb_x11.c: the wait until the next refresh callback */
 void framecb_fire(void);              /* run the callbacks that are due */
 

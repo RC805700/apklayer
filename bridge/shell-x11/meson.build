@@ -23,9 +23,10 @@ if x11_deps[0].found() and x11_deps[1].found() and x11_deps[2].found() and x11_d
     x11_args += '-DHAVE_XCB_CURSOR'
     x11_deps += xcb_cursor_dep
   endif
-  x11_src = ['main.c', 'window.c', 'present.c', 'input.c', 'xi2.c', 'ime.c', 'vsync.c', 'clipboard.c', 'cursor.c',
+  x11_src = ['main.c', 'window.c', 'present.c', 'input.c', 'xi2.c', 'ime.c', 'vsync.c', 'clipboard.c', 'cursor.c', 'nav.c',
              'keymap_overlay_x11.c', 'testinput.c', 'stubs.c',
-             '../shell/client.c', '../shell/gamepad.c', '../shell/keymap.c', '../shell/keymap_edit.c', '../shell/perf.c']
+             '../shell/client.c', '../shell/gamepad.c', '../shell/keymap.c', '../shell/keymap_edit.c', '../shell/perf.c',
+             '../shell/navbar_draw.c']
   x11_deps += [dependency('cairo')]
   # The render filter, as bridge/shell builds it: EGL, GBM and GLES for the pass; Vulkan headers for ZeroFG (frame
   # generation's engine, which the pass shares through HAVE_SHARPEN_ZFG). Without the first three, the shell falls

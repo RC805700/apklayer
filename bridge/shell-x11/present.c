@@ -152,10 +152,12 @@ void window_dmabuf_attach(struct window *w, int buf, const int32_t *damage)
     present_pixmap(w, w->dbufs[buf].pixmap, buf, 0, MSG_DMABUF_RELEASE, damage);
 }
 
-/* The app's buffer through the render filter when it can draw it, else as it is (dmabuf.c window_dmabuf_show). */
+/* The app's buffer through the render filter when it can draw it, then frame generation
+ * (over filtered pictures or the app's own), else as it is (dmabuf.c window_dmabuf_show). */
 void window_dmabuf_show(struct window *w, int buf, const int32_t *damage)
 {
     if (sharpen_win_show(w, buf)) return;  /* the render filter: frame generation, when on, takes its pictures */
+    if (fgwin_frame(w, buf)) return;
     window_dmabuf_attach(w, buf, damage);
 }
 

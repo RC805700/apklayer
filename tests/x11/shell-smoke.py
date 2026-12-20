@@ -60,21 +60,32 @@ try:
         else:
             s.sendall(struct.pack("<II", t, len(payload)) + payload)
 
+    received_fds = []
+
     def recv(timeout):
         s.settimeout(timeout)
         h = b""
         while len(h) < 8:
-            c = s.recv(8 - len(h))
+            # recvmsg even for the header: an fd travels with the first byte of its message
+            c, anc, _, _ = s.recvmsg(8 - len(h), socket.CMSG_SPACE(16 * 4))
             if not c:
                 return None
             h += c
+            for level, kind, data in anc:
+                if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                    received_fds.extend(struct.unpack("<%di" % (len(data) // 4), data))
         t, n = struct.unpack("<II", h)
         d = b""
         while len(d) < n:
-            c = s.recv(n - len(d))
+            # the shell passes fds (a buffer, the navigation bar's pixels): take them
+            # with the payload so the kernel does not have to close them
+            c, anc, _, _ = s.recvmsg(n - len(d), socket.CMSG_SPACE(16 * 4))
             if not c:
                 break
             d += c
+            for level, kind, data in anc:
+                if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                    received_fds.extend(struct.unpack("<%di" % (len(data) // 4), data))
         return t, d
 
     seen = []
@@ -120,14 +131,15 @@ try:
         fail("no VSYNC")
 
     def test_input(kind, a, b, c, text=b""):
-        """Sends one TEST_INPUT and returns the messages the shell sent before TEST_DONE."""
-        del seen[:]
+        """Sends one TEST_INPUT and returns the messages the shell sent before TEST_DONE
+        (seen keeps everything, so messages that arrived between calls are not lost)."""
+        start = len(seen)
         payload = struct.pack("<4i", kind, a, b, c) + b"smoke.app\0" + text
         send(11, payload)
         m = wait_for(115)
         if not m or struct.unpack("<i", m[1][:4])[0] != 0:
             fail("test input %d refused" % kind)
-        return list(seen)
+        return seen[start:]
 
     def touch(msgs, action, finger=None):
         for t, d in msgs:
@@ -138,7 +150,7 @@ try:
                 return True
         return False
 
-    test_input(0, 0, 0, 0)            # TEST_FOCUS
+    first = test_input(0, 0, 0, 0)    # TEST_FOCUS; the navigation bar's pixels came with the window
     test_input(1, 30, 1, 0)           # TEST_KEY: evdev 30 = 'a' down
     test_input(1, 30, 0, 0)           # 'a' up
     if not touch(test_input(3, 0, 5, 5), 0):   # TEST_TOUCH {action, x, y}: down at 5,5
@@ -160,6 +172,23 @@ try:
         fail("a mapped key did not become a finger")
     test_input(1, 30, 0, 0)           # 'a' up: nothing left over
 
+    # The navigation bar: the display owner composes it, the shell draws it and sends
+    # the pixels (116) with a memfd; a press in its strip redraws with the ripple, the
+    # release over it is Android's Back (105 down and up).
+    if 116 not in [t for t, _ in seen]:   # cumulative: they came right after the window's CONFIGURE
+        fail("no navigation bar pixels after CONFIGURE")
+    # the strip's y follows the window's size (a tiling WM resizes it): the last CONFIGURE
+    cfgs = [struct.unpack("<10i", d[:40]) for t, d in seen if t == 107]
+    win_w, win_h = (cfgs[-1][1], cfgs[-1][2]) if cfgs else (320, 240)
+    bar_y = win_h - 10
+    if 116 not in [t for t, _ in test_input(2, 10, bar_y, 1)]:    # TEST_POINTER press in the strip
+        fail("no navigation bar redraw on press")
+    rel = [t for t, _ in test_input(2, 10, bar_y, -1)]           # release: Back
+    if 116 not in rel or rel.count(105) < 2:
+        fail("the navigation bar release did not send Back (%s)" % rel)
+    if not received_fds:
+        fail("no navigation bar memfd received")
+
     if 103 not in [t for t, _ in test_input(8, 0, 0, 0)]:   # TEST_CLOSE: CLOSE (103) goes to the app, then TEST_DONE
         fail("no CLOSE after TEST_CLOSE")
 
@@ -173,7 +202,7 @@ finally:
     shell.wait(timeout=2)
     if xvfb: xvfb.wait(timeout=2)
 
-print("OK: CONFIGURE, DMABUF_FRAME/RELEASE (plain, filter- and framegen-flagged), VSYNC, touch/mapped key/close")
+print("OK: CONFIGURE, DMABUF_FRAME/RELEASE (plain, filter- and framegen-flagged), VSYNC, touch/mapped key/close, navbar pixels+press/Back")
 if os.environ.get("SHELL_SMOKE_VERBOSE"):
     shell_log.seek(0)
     print("--- shell log ---\n" + shell_log.read())

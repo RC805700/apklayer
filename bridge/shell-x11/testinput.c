@@ -68,9 +68,9 @@ static int32_t inject(struct window *w, const int32_t *v, const char *text)
         return 0;
     }
     case TEST_POINTER: {
+        /* as input.c button_event: a press in the navigation strip is the bar's */
+        if (v[3] != 0 && window_nav_strip(w, v[2])) { nav_press(w, v[1], v[3] > 0); return 0; }
         int kind = v[3] == 0 ? (v[2] ? EV_MOVE : EV_HOVER) : v[3] > 0 ? EV_DOWN : EV_UP;
-        int button = v[3] > 0 ? v[3] : -v[3];
-        (void)button;
         send_input(w, kind, v[1], v[2]);
         return 0;
     }

@@ -102,6 +102,7 @@ void window_send_configure(struct window *w)
     send_msg(W_TARGET(w), MSG_CONFIGURE, v, 10);
     send_msg(W_TARGET(w), MSG_DISPLAY, (int32_t[]){ output_refresh_mhz }, 1);
     w->configured = 1;
+    nav_update(w);   /* the bar the display composes, at the new size (nav.c) */
 }
 
 void window_focus(struct window *w, int focused)
@@ -190,7 +191,12 @@ void window_press_nav(struct window *w, int pressed)
     /* The bar is the display's; the pressed look would need new pixels from it (MSG_NAVBAR_PIXELS), so only the action follows. */
     if (!pressed) window_send_back(w, 1);
 }
-void window_set_dark(struct window *w, int dark) { w->dark = dark; }
+void window_set_dark(struct window *w, int dark)
+{
+    if (w->dark == dark) return;
+    w->dark = dark;
+    if (w->configured) nav_update(w);
+}
 
 void window_attach_input(struct client *c, int own_id, const char *title)
 {
@@ -226,6 +232,7 @@ void window_destroy(struct window *w)
     sharpen_win_destroy(w);   /* its helper threads and slots before the buffers they read */
     for (int i = 0; i < DBUF_MAX; i++)
         if (w->dbufs[i].pixmap) xcb_free_pixmap(xc, w->dbufs[i].pixmap);
+    nav_destroy(w);
     if (w->map) munmap(w->map, w->map_len);
     if (w->shm_fd >= 0) close(w->shm_fd);
     for (int i = 0; i < 2; i++) if (w->img[i]) xcb_image_destroy(w->img[i]);
@@ -247,6 +254,8 @@ void window_create(struct client *c, int id, int width, int height, const char *
     w->shown_lw = w->w;
     w->scale = 100;
     w->shm_fd = -1;
+    w->nav.fd = -1;
+    w->nav.pressed = -1;   /* NAV_NONE */
     snprintf(w->title, sizeof w->title, "%s", title ? title : "");
     w->mode = c->window_mode ? c->window_mode - 1 : WM_AUTO;
     w->mobile = w->mode == WM_MOBILE;

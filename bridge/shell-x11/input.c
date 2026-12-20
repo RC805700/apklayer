@@ -110,9 +110,6 @@ static int resize_direction(const struct window *w, int x, int y)
     return -1;
 }
 
-/* A press in the navigation strip on button 1: the bar takes it, and releasing there is Back. */
-static struct window *nav_pressed;
-
 /* X button numbers as evdev codes (the codes the key mapping binds: BTN_LEFT ... BTN_EXTRA). */
 static uint32_t evdev_button(uint32_t b)
 {
@@ -148,9 +145,8 @@ static void button_event(struct window *w, xcb_button_press_event_t *e, int down
         if (down) window_send_back(w, 0);
         return;
     }
-    if (b == 1 && window_nav_strip(w, y)) {
-        if (down) nav_pressed = w;
-        else if (nav_pressed) { window_press_nav(nav_pressed, 0); nav_pressed = NULL; }
+    if (b == 1 && (window_nav_strip(w, y) || (down && w->nav.pressed >= 0))) {
+        nav_press(w, x, down);   /* the display-composed bar: ripple on press, Back on release (nav.c) */
         return;
     }
     if (b == 1 && down) {
