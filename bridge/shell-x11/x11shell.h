@@ -1,0 +1,225 @@
+#ifndef APKLAYER_X11SHELL_H
+#define APKLAYER_X11SHELL_H
+/* X11 backend for apklayer-shell. It implements the app<->shell protocol documented in
+ * ../shell/shell.h (the same wire format, the same messages) and reuses ../shell/client.c
+ * verbatim (compiled with -DAPKLAYER_SHELL_X11 so it includes this header instead).
+ *
+ * Only the compositor-facing half is replaced: instead of wl_surface/xdg_toplevel/dmabuf,
+ * windows are XCB windows, frames become pixmaps through DRI3 (or a plain XImage copy),
+ * and presentation goes through the Present extension. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+#include <xcb/xcb.h>
+#include <xcb/xcb_image.h>
+
+/* ---- wire protocol: kept in sync with ../shell/shell.h ---- */
+enum { MSG_HELLO = 1, MSG_WINDOW_CREATE, MSG_FRAME, MSG_WINDOW_DESTROY,
+       MSG_INPUT = 101, MSG_CLOSE = 103, MSG_RELEASE = 104,
+       MSG_KEY = 105, MSG_SCROLL = 106, MSG_CONFIGURE = 107, MSG_STATE = 108, MSG_CLIPBOARD = 109, MSG_IME = 110, MSG_TOUCH = 111, MSG_DISPLAY = 112, MSG_VSYNC = 113, MSG_DMABUF_RELEASE = 114 };
+#define MSG_DMABUF_FRAME 8
+#define MSG_GRALLOC_FRAME 14
+#define MSG_ATTACH_INPUT 9
+#define MSG_WINDOW_SIZE 10
+#define MSG_VSYNC_REQUEST 7
+#define MSG_TEST_INPUT 11
+#define MSG_TEST_DONE 115
+#define MSG_DECOR_DARK 13
+#define MSG_WINDOW_MODE 15
+#define MSG_NAVBAR 16
+#define MSG_FULLSCREEN 18
+#define MSG_NAVBAR_LAYER 17
+#define MSG_NAVBAR_PIXELS 116
+#define MSG_LAYOUT 118
+#define MSG_TABLET 117
+#define MSG_PAD_DEVICE 119
+#define MSG_PAD_EVENT 120
+#define MSG_POINTER_CAPTURE 20
+#define MSG_MOUSE 121
+#define MSG_PAD_RUMBLE 19
+#define MSG_GAMEMODE 22
+#define MSG_ACTIVATE 12
+#define MSG_TEXT_INPUT 6
+#define MSG_CLIPBOARD_SET 5
+#define MSG_CLIPBOARD_SET_RICH 60
+#define MSG_CLIPBOARD_RICH 130
+enum { EV_DOWN = 0, EV_UP = 1, EV_MOVE = 2, EV_HOVER = 3, EV_SECONDARY = 4, EV_KEY = 100 };
+enum { WM_AUTO = 0, WM_DESKTOP = 1, WM_MOBILE = 2 };
+enum { NB_AUTO = 0, NB_ON = 1, NB_OFF = 2 };
+enum { TEST_FOCUS, TEST_KEY, TEST_POINTER, TEST_TOUCH, TEST_TEXT, TEST_RESIZE, TEST_SCALE, TEST_MAXIMIZE, TEST_CLOSE, TEST_IME, TEST_OUTPUT, TEST_LAYOUT, TEST_WHEEL, TEST_PEN, TEST_SUSPEND, TEST_OVERLAY };
+#define MAX_CLIENTS 32
+#define MAX_WINDOWS 64
+#define CLIENT_MAX_FDS 16
+#define DBUF_MAX 8
+#define CLIPBOARD_FDS 2         /* one selection pipe pair */
+#define GAMEPAD_FDS 1
+
+struct client {
+    int fd, pid;
+    int stalled;
+    uint8_t *pend;
+    size_t pend_len, pend_cap;
+    int refresh_mhz;
+    char pkg[128];
+    size_t last_clipboard_len;
+    char *last_clipboard;
+    uint64_t last_rich_sig;
+    uint8_t rx[65536];
+    size_t rx_len;
+    int fds[CLIENT_MAX_FDS];
+    int nfds;
+    char attach_title[64];
+    int attach_id;
+    int dark;
+    int window_mode;
+    int navbar_pref;
+};
+
+struct dbuf {
+    xcb_pixmap_t pixmap;        /* DRI3 import or a copy fallback, 0 when absent */
+    int used;                   /* a frame with this index was presented */
+    int valid;                  /* the slot holds a usable pixmap */
+};
+
+struct window {
+    struct client *client;
+    int id, w, h;               /* w,h: pixels of the shown buffer */
+    int shown_lw;               /* logical width those w pixels are shown at */
+    int client_w, client_h;     /* last content size the app was told (CONFIGURE) */
+    int scale;                  /* app scale, percent (100 on X11 unless overridden) */
+    int configured;
+    int mapped;
+    int mobile;
+    int mode;
+    int navbar_pref;
+    int fullscreen, maximized;
+    int nav_hidden, nav_h, nav_layer;
+    int input_type, ime_options;
+    int text_input_enabled;
+    int dark;
+    int filter, neural, fast, sharpl, framegen, fg_said;
+    int proxy_id;
+    struct client *proxy;
+    char title[128];
+    xcb_window_t xwin;
+    uint32_t present_eid;       /* Present needs its own XID, separate from the window */
+    xcb_pixmap_t last_pixmap;
+    struct dbuf dbufs[DBUF_MAX];
+    /* shm frames from WINDOW_CREATE */
+    char *map;
+    size_t map_len;
+    int shm_fd;
+    xcb_shm_seg_t shm_seg;
+    struct xcb_image_t *img[2];
+    int shm_slot;
+    int pending_damage[4];
+    int32_t pending_ddamage[4];
+    void *sharp;                /* reserved: the render filter is Wayland/GBM-only for now */
+};
+
+#define W_TARGET(w) ((w)->proxy ? (w)->proxy : (w)->client)
+#define W_ID(w) ((w)->proxy ? (w)->proxy_id : (w)->id)
+static inline int window_px(const struct window *w, int v) { return w->shown_lw > 0 ? (int)((long)v * w->w / w->shown_lw) : v; }
+
+/* ---- globals defined in main.c ---- */
+extern xcb_connection_t *xc;
+extern xcb_screen_t *screen;
+extern xcb_window_t root_window;
+extern struct window windows[MAX_WINDOWS];
+extern struct client clients[MAX_CLIENTS];
+extern struct window *pointer_focus, *keyboard_focus;
+extern uint32_t last_input_serial;
+extern int output_refresh_mhz;
+extern int output_w, output_h;
+extern int debug_input;
+extern void *text_mgr;              /* no text-input-v3 on X11: always NULL in this backend */
+extern int have_dri3, have_present, have_shm, have_randr;
+extern uint8_t dri3_base, present_base;
+extern xcb_atom_t atom_wm_delete, atom_wm_name, atom_net_wm_name, atom_utf8,
+                 atom_net_wm_state, atom_net_wm_state_fullscreen, atom_net_wm_state_max_v,
+                 atom_net_wm_state_max_h, atom_net_active, atom_net_frame_extents,
+                 atom_wm_class, atom_net_wm_window_type, atom_net_wm_pid,
+                 atom_clipboard, atom_primary, atom_targets, atom_string, atom_uri_list;
+
+/* ---- functions shared with ../shell/client.c ---- */
+int send_msg(struct client *c, uint32_t type, const int32_t *v, int n);
+void send_msg_fd(struct client *c, uint32_t type, const int32_t *v, int n, int fd);
+void send_bytes(struct client *c, uint32_t type, const char *data, size_t len);
+void send_input(struct window *w, int32_t type, int32_t a, int32_t b);
+void client_flush(struct client *c);
+void client_read(struct client *c);
+
+struct window *window_find(struct client *c, int id);
+struct window *window_find_input(struct client *c, int id);
+struct window *window_for_window(xcb_window_t xw);
+void window_create(struct client *c, int id, int width, int height, const char *path, const char *title);
+void window_destroy(struct window *w);
+void window_frame(struct window *w, int buf, const int32_t *damage);
+void window_dmabuf_frame(struct window *w, const int32_t *m, const int *fds, int nfds);
+void window_gralloc_frame(struct window *w, const int32_t *m, uint32_t len, const int *fds, int nfds);
+void window_gamemode(int on);
+void window_attach_input(struct client *c, int own_id, const char *title);
+void window_drop_proxy(struct client *c);
+void window_request_size(struct window *w, int lw, int lh);
+void window_set_mode(struct window *w, int mode);
+void window_nav_visible(struct window *w, int visible);
+void window_nav_layer(struct window *w);
+void window_set_fullscreen(struct window *w, int on);
+void window_set_dark(struct window *w, int dark);
+void window_send_configure(struct window *w);
+void window_to_app(const struct window *w, int *x, int *y);
+void window_close(struct window *w);
+void window_focus(struct window *w, int focused);
+void window_present(struct window *w, xcb_pixmap_t pixmap, int buf, int temporary, const int32_t *damage);
+void present_complete(uint32_t serial, uint64_t ust);
+
+void input_init(void);
+void input_events(xcb_generic_event_t *ev);
+void pointerlock_set(struct window *w, int on);
+void keyboard_inject_focus(struct window *w);
+
+void vsync_init(void);
+void client_vsync_request(struct client *c, int id);
+void client_vsync_forget(struct client *c);
+void vsync_source_changed(void);
+void display_refresh_changed(void);
+void display_refresh_poll(void);
+int vsync_timeout(void);
+void vsync_due(void);
+void vsync_complete(uint32_t serial, uint64_t ust);
+
+void clipboard_init(void);
+void clipboard_set(struct client *c, const char *text, size_t len);
+void clipboard_set_rich(struct client *c, const uint8_t *p, size_t len);
+void clipboard_client_drop(struct client *c);
+void clipboard_push_to(struct window *w);
+void clipboard_events(xcb_generic_event_t *ev);
+void clipboard_pollfds(struct pollfd *p);
+void clipboard_dispatch(struct pollfd *p);
+
+void gamepad_init(void);
+void gamepad_client_hello(struct client *c);
+void gamepad_rumble(const int32_t *v, uint32_t len);
+void gamepad_pollfds(struct pollfd *p);
+void gamepad_dispatch(struct pollfd *p);
+
+void text_input_enable(struct window *w, int enable);
+void text_input_surrounding(struct window *w, int cursor, int anchor, const char *text, size_t len);
+void maliit_surrounding(struct window *w, int cursor, int anchor, const char *text, size_t len);
+void activate_message(const uint8_t *p, uint32_t len);
+void test_input(struct client *c, const uint8_t *p, uint32_t len);
+long long now_ms(void);
+
+#endif

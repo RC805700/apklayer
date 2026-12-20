@@ -35,6 +35,7 @@ apps and games see real Android, shown as Wayland windows. Details of that route
 | `bridge/native/` | The JNI shim that registers Android's natives, system properties, the path layer, TLS and binder glue, `NativeLoader` support for apps' `.so`. |
 | `bridge/hals/` | Host side of the graphics, audio and media HALs (GBM/EGL, PipeWire, GStreamer). |
 | `bridge/shell/` | `apklayer-shell`: the session's Wayland side (protocol documented in `shell.h`). |
+| `bridge/shell-x11/` | early X11 backend: same socket protocol, XCB windows, DRI3/Present frames; picked on `XDG_SESSION_TYPE=x11`. |
 | `aosp/` | Android-side modules built in the LineageOS tree: HALs (gralloc, composer, mapper, EGL, Vulkan, audio, media), services, tools. |
 | `runtime/host/jvm.args` | JDK `--add-opens` flags Robolectric needs on modern SDKs. |
 | `bin/apklayer` | CLI. `install`: dex2jvm (cached by APK sha256 + android-all + dex2jvm commit) → DenyInstrument → `Main --describe`. `run`: starts the services on demand and the app JVM. |

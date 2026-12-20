@@ -78,6 +78,10 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - NewPipe fullscreen: host side fixed (synchronous hide, CHANGELOG 2026-12-16); the player itself is untested on a fresh data home (media.ccc.de link opens no player). Probe: tests/vm/newpipe-fullscreen.sh.
 - IME look: on the desktop the Android keyboard (FlorisBoard enabled) shows no window; typing reaches the field.
 
+## X11 backend (2026-12-20, early)
+- `bridge/shell-x11/` reuses the app<->shell socket protocol and `../shell/client.c`; XCB replaces the compositor side. Works: X windows with EWMH state, DRI3 pixmaps + an XImage copy fallback, Present/buffer release, core keyboard/mouse, text clipboard, CONFIGURE/STATE/VSYNC/DISPLAY. Wire XI2 pen/touch/pointer capture (`zwp_tablet_v2`/pointer constraints have no X11 protocol), IME (text-input-v3 -> ibus/fcitx5 or Maliit D-Bus), rich clipboard (Xdnd, HTML/image/files), Halium gralloc (android_wlegl has no X11 path), fractional scale/per-output density, server-side decoration negotiation, manager backend (Slint's X11 backend instead of `wlshell.cpp`), Flatpak `--socket=x11`, and tests on a real Xorg session (Xvfb's Present has no CompleteNotify).
+- On real X servers check DRI3 modifier imports and Present events; the Xvfb smoke test only exercised the copy fallback and clock vsync.
+
 ## x86_64 (2026-12-15)
 - arm32 apps on x86_64 (docs/ARM32.md): JNI, GL, Vulkan, sound, codec, camera, touch, keyboard and Back work (group arm32-input, Intel and AMD), NativeActivity and host name lookup too (runtime 0.5.19, in the prebuilts, not released yet: 0.5.18 lacks them); open: gamepads, large video.
 - Two builds on one machine delete each other's AOT cache, and it is not made again (CHANGELOG 2026-12-15).

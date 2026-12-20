@@ -1,0 +1,131 @@
+/* Core X11 keyboard and pointer input -> the app's MSG_KEY / MSG_INPUT / MSG_SCROLL.
+ * XI2 tablet/touch, pointer capture and IME are not wired up yet (see docs/PLAN.md). */
+#include "x11shell.h"
+#include <xcb/xcb_keysyms.h>
+#include <xkbcommon/xkbcommon.h>
+
+static xcb_key_symbols_t *symbols;
+
+long long now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* From bridge/shell/keyboard.c: keysym -> Android keycode, unicode from the keysym. */
+static int32_t keysym_to_android(xkb_keysym_t sym, int32_t *uni)
+{
+    uint32_t ch = xkb_keysym_to_utf32(sym);
+    *uni = (int32_t)ch;
+    if (ch >= 'a' && ch <= 'z') return 29 + (int32_t)(ch - 'a');
+    if (ch >= 'A' && ch <= 'Z') return 29 + (int32_t)(ch - 'A');
+    if (ch >= '0' && ch <= '9') return 7 + (int32_t)(ch - '0');
+    if (sym >= XKB_KEY_F1 && sym <= XKB_KEY_F12) return 131 + (int32_t)(sym - XKB_KEY_F1);
+    switch (sym) {
+    case XKB_KEY_Insert: return 124;
+    case XKB_KEY_Caps_Lock: return 115;
+    case XKB_KEY_Num_Lock: return 143;
+    case XKB_KEY_Scroll_Lock: return 116;
+    case XKB_KEY_Menu: return 82;
+    case XKB_KEY_Return: case XKB_KEY_KP_Enter: return 66;
+    case XKB_KEY_BackSpace: return 67;
+    case XKB_KEY_Tab: return 61;
+    case XKB_KEY_space: return 62;
+    case XKB_KEY_Escape: case XKB_KEY_XF86Back: return 4;
+    case XKB_KEY_Delete: return 112;
+    case XKB_KEY_Home: return 3;
+    case XKB_KEY_End: return 123;
+    case XKB_KEY_Page_Up: return 92;
+    case XKB_KEY_Page_Down: return 93;
+    case XKB_KEY_Up: return 19;
+    case XKB_KEY_Down: return 20;
+    case XKB_KEY_Left: return 21;
+    case XKB_KEY_Right: return 22;
+    case XKB_KEY_Shift_L: return 59;
+    case XKB_KEY_Shift_R: return 60;
+    case XKB_KEY_Control_L: return 129;
+    case XKB_KEY_Control_R: return 130;
+    case XKB_KEY_Alt_L: return 57;
+    case XKB_KEY_Alt_R: return 58;
+    case XKB_KEY_Meta_L: case XKB_KEY_Super_L: return 117;
+    case XKB_KEY_Meta_R: case XKB_KEY_Super_R: return 118;
+    default: return 0;
+    }
+}
+
+static uint32_t meta(uint16_t state)
+{
+    uint32_t m = 0;
+    if (state & 1) m |= 1;             /* Shift */
+    if (state & 8) m |= 2;             /* Mod1 = Alt */
+    if (state & 4) m |= 0x1000;        /* Control */
+    if (state & 64) m |= 0x10000;      /* Mod4 = Super/Meta */
+    return m;
+}
+
+static void key_event(struct window *w, xcb_key_press_event_t *e, int down)
+{
+    xcb_keysym_t sym = xcb_key_symbols_get_keysym(symbols, e->detail, 0);
+    int32_t uni = 0;
+    int32_t code = keysym_to_android(sym, &uni);
+    int32_t v[5] = { W_ID(w), down ? 0 : 1, code, uni, (int32_t)meta(e->state) };
+    send_msg(W_TARGET(w), MSG_KEY, v, 5);
+    if (debug_input) fprintf(stderr, "[x11-shell] key %u -> %d '%c' %s\n", e->detail, code, uni ? (char)uni : '?', down ? "down" : "up");
+    last_input_serial++;
+}
+
+static void button_event(struct window *w, xcb_button_press_event_t *e, int down)
+{
+    int x = e->event_x, y = e->event_y;
+    uint32_t b = e->detail;
+    int32_t v[6];
+    if (b == 4 || b == 5 || b == 6 || b == 7) {
+        if (!down) return;
+        int vertical = b <= 5;
+        int dir = (b == 4 || b == 6) ? 1 : -1;
+        v[0] = W_ID(w); v[1] = x; v[2] = y;
+        v[3] = vertical ? dir * 10000 : 0;
+        v[4] = vertical ? 0 : dir * 10000;
+        v[5] = (int32_t)meta(e->state);
+        send_msg(W_TARGET(w), MSG_SCROLL, v, 6);
+        return;
+    }
+    if (b == 3) send_input(w, EV_SECONDARY, x, y);
+    else send_input(w, down ? EV_DOWN : EV_UP, x, y);
+    if (down) { pointer_focus = w; keyboard_focus = w; last_input_serial++; }
+}
+
+void input_init(void)
+{
+    symbols = xcb_key_symbols_alloc(xc);
+}
+
+void input_events(xcb_generic_event_t *ev)
+{
+    uint8_t type = ev->response_type & 0x7f;
+    if (type == XCB_KEY_PRESS || type == XCB_KEY_RELEASE) {
+        xcb_key_press_event_t *e = (void *)ev;
+        struct window *w = window_for_window(e->event);
+        if (w) key_event(w, e, type == XCB_KEY_PRESS);
+    } else if (type == XCB_BUTTON_PRESS || type == XCB_BUTTON_RELEASE) {
+        xcb_button_press_event_t *e = (void *)ev;
+        struct window *w = window_for_window(e->event);
+        if (w) button_event(w, e, type == XCB_BUTTON_PRESS);
+    } else if (type == XCB_MOTION_NOTIFY) {
+        xcb_motion_notify_event_t *e = (void *)ev;
+        struct window *w = window_for_window(e->event);
+        if (w) send_input(w, (e->state & (1u << 8)) ? EV_MOVE : EV_HOVER, e->event_x, e->event_y);
+    } else if (type == XCB_ENTER_NOTIFY) {
+        xcb_enter_notify_event_t *e = (void *)ev;
+        struct window *w = window_for_window(e->event);
+        if (w) { pointer_focus = w; send_input(w, EV_HOVER, e->event_x, e->event_y); }
+    } else if (type == XCB_LEAVE_NOTIFY) {
+        xcb_leave_notify_event_t *e = (void *)ev;
+        struct window *w = window_for_window(e->event);
+        if (w && pointer_focus == w) pointer_focus = NULL;
+    }
+}
+
+void pointerlock_set(struct window *w, int on) { (void)w; (void)on; }
+void keyboard_inject_focus(struct window *w) { (void)w; }

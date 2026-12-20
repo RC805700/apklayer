@@ -5,7 +5,7 @@ Released versions come as a deb (Ubuntu 24.04, Debian 13; arm64): `sudo apt inst
 Step by step, from a fresh Linux machine to an Android app in a window. Tested on Ubuntu 24.04 arm64 (a Parallels VM, GNOME Wayland, Mesa virgl), 2026-11-04, from a fresh clone.
 x86_64 has its own prebuilts but was never run on a real PC (`docs/X86_64.md`); the steps below are written for arm64.
 
-What you need: arm64 Linux with **Ubuntu 24.04 or newer** (tested; Debian 13 should take the same packages, untested), a **Wayland** desktop session (GNOME, KDE), a GPU with Mesa (GBM, EGL, GLES), PipeWire for audio,
+What you need: arm64 Linux with **Ubuntu 24.04 or newer** (tested; Debian 13 should take the same packages, untested), a **Wayland** desktop session (GNOME, KDE; fully supported) or an **X11** one (early backend: windows, frames, keyboard/mouse and text clipboard; see `docs/PLAN.md`), a GPU with Mesa (GBM, EGL, GLES), PipeWire for audio,
 about 5 GB of disk for the sources, prebuilts, build and install. No root step: binder is apklayer's own userspace one (docs/BINDER.md); the kernel's
 binder driver is an option (step 2).
 Nothing here needs the LineageOS tree: the Android parts come from the `prebuilts` branch of this repository.
@@ -187,7 +187,7 @@ permissions close to others.
 - Logs: `~/.local/state/apklayer/<instance>/` (`default` for the default instance): `stack.log` (the services' start), `shell.log` (windows, frames, input),
   one log per Android service (`surfaceflinger.log`, `audioserver.log`...) and per app process. `bin/apklayer status` shows what runs.
 - "the Android services did not come up": `binderd.log` in the instance's logs (the userspace binder); with the kernel binder its devices may be missing (`ls /dev/binderfs`; run step 2 again after a reboot); or another instance uses the same id.
-- "the shell did not listen": no Wayland session (`echo $WAYLAND_DISPLAY`); apklayer does not run on X11 or a text console.
+- "the shell did not listen": no desktop session (`echo $XDG_SESSION_TYPE`, `$WAYLAND_DISPLAY` / `$DISPLAY`); apklayer needs a Wayland or X11 session, not a text console.
 - An app that closes at once: its log names the cause; `bin/apklayer info <package>` shows what was installed. Converted classes are cached: after an
   apklayer update that changed dex2jvm, install the app again.
 - A host without a GPU (a cloud VM, a container host): `sudo modprobe vkms` (the kernel's virtual KMS device; `echo vkms | sudo tee /etc/modules-load.d/vkms.conf` keeps it) and be in the `video` group. `apklayer gpus` then lists vkms by its card node (`/dev/dri/card<n>`, it has no render node) and an instance with no other GPU runs on it: Mesa renders on the CPU (kms_swrast/llvmpipe), buffers are dumb buffers. Slow (a game at a few frames per second at best), for tests. vgem (render node `renderD128` on such hosts) allocates nothing and is never the default (`apklayer-gfx: ... allocates no buffers`).
@@ -313,7 +313,7 @@ Permissions (`finish-args` in `flatpak/io.github.erfanoabdi.Apklayer.yml`) and w
 | Permission | Why |
 |---|---|
 | `--device=dri` | the GPU's render nodes. Input comes through Wayland and cameras through PipeWire; USB devices (`apklayer usb`) and the force-feedback vibrator's `/dev/input` need `flatpak override --user --device=all io.github.erfanoabdi.Apklayer` (Flatpak's `--device=usb`/`input` need Flatpak 1.16, Ubuntu 24.04 has 1.14) |
-| `--socket=wayland`, `--share=ipc` | apps' windows and the manager (Wayland only, no X11) |
+| `--socket=wayland`, `--share=ipc` | apps' windows and the manager (Wayland; an X11 Flatpak needs `--socket=x11` and a build with the X11 backend) |
 | `--socket=pulseaudio`, `--filesystem=xdg-run/pipewire-0` | the audio backends (`apklayer providers`) and PipeWire cameras |
 | `--share=network` | apps' internet, `apklayer setup`'s downloads |
 | `--allow=bluetooth`, `--system-talk-name=org.bluez`, `--system-talk-name=org.freedesktop.GeoClue2`, `--talk-name=org.freedesktop.Notifications` | Bluetooth, location, notifications |

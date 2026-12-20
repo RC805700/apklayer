@@ -305,7 +305,11 @@ NativeEnv nativeEnv(const Layout& layout, const Instance& instance) {
     const std::string& n = layout.native;
     const std::string& l = layout.androidLibs;
     env["XDG_RUNTIME_DIR"] = layout.runtimeHome;
-    if (!env.count("WAYLAND_DISPLAY")) env["WAYLAND_DISPLAY"] = "wayland-0";
+    const char *session = getenv("XDG_SESSION_TYPE");
+    if (!session && env.count("WAYLAND_DISPLAY")) session = "wayland";
+    if ((!session || strcmp(session, "x11")) && !env.count("WAYLAND_DISPLAY")) env["WAYLAND_DISPLAY"] = "wayland-0";
+    /* X11 sessions: DISPLAY and XAUTHORITY must reach the shell (startShell inherits env). */
+    (void)session;
     haliumEnvDefaults(env, layout);
     // NVIDIA's GL shader cache: the default (~/.cache/nvidia/GLCache, 128 MB, shared with every program) was nearly full with apklayer's alone, so
     // shaders were compiled again; apklayer's own, 1 GB, not trimmed by the driver. The user's own setting wins; a sandboxed app keeps its view's cache

@@ -1,6 +1,8 @@
 // Where things are: the install root, the staged native runtime, per-user data, and the per-instance state and runtime directories.
 #pragma once
 
+#include <cstdlib>
+#include <cstring>
 #include <string>
 
 #include "util.h"
@@ -34,7 +36,20 @@ struct Layout {
     std::string hostClasses() const { return join(native, "aosp/host-classes.jar"); }
     std::string frameworkDir() const { return join(native, "aosp/android-all"); }
     std::string dex2jvmJar() const { return join(build, "runtime/dex2jvm/dex2jvm.jar"); }
-    std::string shellBinary() const { return join(build, "bridge/shell/apklayer-shell"); }
+    // X11 sessions use the XCB backend when it was built; Wayland keeps the original shell.
+    std::string shellBinary() const {
+        const char *type = getenv("XDG_SESSION_TYPE");
+        bool x11 = type ? !strcmp(type, "x11") : false;
+        if (!type) {
+            const char *display = getenv("DISPLAY"), *wayland = getenv("WAYLAND_DISPLAY");
+            x11 = display && *display && (!wayland || !*wayland);
+        }
+        if (x11) {
+            std::string alt = join(build, "bridge/shell/apklayer-shell-x11");
+            if (isExecutable(alt)) return alt;
+        }
+        return join(build, "bridge/shell/apklayer-shell");
+    }
     std::string shellSocket() const { return join(runtimeHome, "apklayer/shell.sock"); }
     std::string cliBinary() const;  // this tool, for the Java side (-Dapklayer.cli); APKLAYER_CLI overrides it (a wrapped package: cli/layout.cpp)
 };

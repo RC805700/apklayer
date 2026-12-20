@@ -1,5 +1,10 @@
-/* App connections: the unix socket protocol (see shell.h) and sending messages to apps. */
+/* App connections: the unix socket protocol (see shell.h) and sending messages to apps.
+ * The X11 backend compiles the same dispatcher against its own platform header. */
+#ifdef APKLAYER_SHELL_X11
+#include "x11shell.h"
+#else
 #include "shell.h"
+#endif
 #include <sys/uio.h>
 
 /* ---- sending to apps ---- */

@@ -108,7 +108,7 @@ const std::set<std::string> kLaunchEnv = {"APKLAYER_INTENT_FILE", "APKLAYER_INTE
 // warm spare (~2.3 s more per launch). apklayer's and Android's own, the loaders', the JVM's, the GPU drivers' (Mesa, NVIDIA, Vulkan, ANGLE), the
 // session's sockets and directories, the locale HotSpot and glibc take at start (LANG, LC_*; not gettext's LANGUAGE), the audio and the allocator.
 // Not PATH: the runtime's bin/ comes first (getprop) whatever follows.
-const std::set<std::string> kKeyEnv = {"HOME", "USER", "LOGNAME", "TMPDIR", "TZ", "LANG", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XDG_RUNTIME_DIR",
+const std::set<std::string> kKeyEnv = {"HOME", "USER", "LOGNAME", "TMPDIR", "TZ", "LANG", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR",
                                        "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_DATA_DIRS", "XDG_CONFIG_DIRS",
                                        "DBUS_SESSION_BUS_ADDRESS", "DBUS_SYSTEM_BUS_ADDRESS", "JAVA_HOME", "JAVA_TOOL_OPTIONS",
                                        "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "GLIBC_TUNABLES", "FLATPAK_ID"};

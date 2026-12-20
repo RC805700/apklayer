@@ -1,0 +1,212 @@
+/* X11 window lifecycle and the CONFIGURE/STATE/CLOSE messages the app expects.
+ * X11 has no per-surface scale or subsurfaces: windows are 1:1 pixels at scale 100,
+ * the window manager owns the frame, and the app gets density 160 like a desktop. */
+#include "x11shell.h"
+#include <xcb/xcb_icccm.h>
+#include <xcb/present.h>
+
+struct window *window_find(struct client *c, int id)
+{
+    for (int i = 0; i < MAX_WINDOWS; i++)
+        if (windows[i].client == c && windows[i].id == id) return &windows[i];
+    return NULL;
+}
+
+struct window *window_find_input(struct client *c, int id)
+{
+    for (int i = 0; i < MAX_WINDOWS; i++)
+        if ((windows[i].proxy ? windows[i].proxy : windows[i].client) == c && W_ID(&windows[i]) == id)
+            return &windows[i];
+    return NULL;
+}
+
+struct window *window_for_window(xcb_window_t xw)
+{
+    if (!xw) return NULL;
+    for (int i = 0; i < MAX_WINDOWS; i++)
+        if (windows[i].xwin == xw) return &windows[i];
+    return NULL;
+}
+
+void window_to_app(const struct window *w, int *x, int *y)
+{
+    (void)w; (void)x; (void)y;  /* no orientation on X11 */
+}
+
+void window_send_configure(struct window *w)
+{
+    int cw = w->client_w > 0 ? w->client_w : w->w;
+    int ch = w->client_h > 0 ? w->client_h : w->h;
+    int32_t v[10] = { w->id, cw, ch, 100, 160, w->nav_h, w->mobile, output_w, output_h, 0 };
+    w->shown_lw = cw;
+    w->w = cw; w->h = ch;
+    send_msg(W_TARGET(w), MSG_CONFIGURE, v, 10);
+    send_msg(W_TARGET(w), MSG_DISPLAY, (int32_t[]){ output_refresh_mhz }, 1);
+    w->configured = 1;
+}
+
+void window_focus(struct window *w, int focused)
+{
+    send_msg(W_TARGET(w), MSG_STATE, (int32_t[]){ W_ID(w), focused ? 1 : 0 }, 2);
+    if (focused) { last_input_serial++; clipboard_push_to(w); }
+}
+
+void window_close(struct window *w)
+{
+    send_msg(W_TARGET(w), MSG_CLOSE, (int32_t[]){ W_ID(w) }, 1);
+    window_destroy(w);
+}
+
+static void ewmh_state(xcb_window_t xwin, xcb_atom_t state, int on)
+{
+    xcb_client_message_event_t ev = { 0 };
+    ev.response_type = XCB_CLIENT_MESSAGE;
+    ev.format = 32;
+    ev.window = xwin;
+    ev.type = atom_net_wm_state;
+    ev.data.data32[0] = on ? 1 : 0;   /* _NET_WM_STATE_ADD / REMOVE */
+    ev.data.data32[1] = state;
+    xcb_send_event(xc, 0, root_window, XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY, (const char *)&ev);
+}
+
+void window_set_fullscreen(struct window *w, int on)
+{
+    w->fullscreen = on;
+    ewmh_state(w->xwin, atom_net_wm_state_fullscreen, on);
+    xcb_flush(xc);
+}
+
+void window_set_mode(struct window *w, int mode)
+{
+    w->mode = mode;
+    w->mobile = mode == WM_MOBILE;
+    if (w->mobile) {
+        ewmh_state(w->xwin, atom_net_wm_state_max_v, 1);
+        ewmh_state(w->xwin, atom_net_wm_state_max_h, 1);
+    } else {
+        ewmh_state(w->xwin, atom_net_wm_state_fullscreen, 0);
+        ewmh_state(w->xwin, atom_net_wm_state_max_v, 0);
+        ewmh_state(w->xwin, atom_net_wm_state_max_h, 0);
+    }
+    xcb_flush(xc);
+    window_send_configure(w);
+}
+
+void window_request_size(struct window *w, int lw, int lh)
+{
+    if (lw <= 0 || lh <= 0) return;
+    uint32_t vals[2] = { (uint32_t)lw, (uint32_t)lh };
+    xcb_configure_window(xc, w->xwin, XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, vals);
+    xcb_flush(xc);
+}
+
+void window_nav_visible(struct window *w, int visible) { w->nav_hidden = !visible; }
+void window_nav_layer(struct window *w) { w->nav_layer = 1; }
+void window_set_dark(struct window *w, int dark) { w->dark = dark; }
+
+void window_attach_input(struct client *c, int own_id, const char *title)
+{
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        struct window *w = &windows[i];
+        if (w->client && !strncmp(w->title, title, sizeof w->title - 1)) {
+            w->proxy = c; w->proxy_id = own_id;
+            fprintf(stderr, "[x11-shell] %s took over window '%s'\n", c->pkg, title);
+            window_send_configure(w);
+            return;
+        }
+    }
+    (void)c; (void)own_id;
+}
+
+void window_drop_proxy(struct client *c)
+{
+    for (int i = 0; i < MAX_WINDOWS; i++)
+        if (windows[i].proxy == c) { windows[i].proxy = NULL; windows[i].proxy_id = 0; }
+}
+
+void window_destroy(struct window *w)
+{
+    if (!w->client) return;
+    struct client *c = w->client;
+    xcb_window_t xwin = w->xwin;
+    if (xwin) {
+        xcb_destroy_window(xc, xwin);
+        if (pointer_focus == w) pointer_focus = NULL;
+        if (keyboard_focus == w) keyboard_focus = NULL;
+    }
+    for (int i = 0; i < DBUF_MAX; i++)
+        if (w->dbufs[i].pixmap) xcb_free_pixmap(xc, w->dbufs[i].pixmap);
+    if (w->map) munmap(w->map, w->map_len);
+    if (w->shm_fd >= 0) close(w->shm_fd);
+    for (int i = 0; i < 2; i++) if (w->img[i]) xcb_image_destroy(w->img[i]);
+    memset(w, 0, sizeof *w);
+    (void)c;
+}
+
+void window_create(struct client *c, int id, int width, int height, const char *path, const char *title)
+{
+    struct window *w = window_find(c, id);
+    if (!w) {
+        for (int i = 0; i < MAX_WINDOWS; i++) if (!windows[i].client) { w = &windows[i]; break; }
+        if (!w) return;
+    } else window_destroy(w);
+    memset(w, 0, sizeof *w);
+    w->client = c; w->id = id;
+    w->w = width > 0 ? width : 256; w->h = height > 0 ? height : 256;
+    w->client_w = w->w; w->client_h = w->h;
+    w->shown_lw = w->w;
+    w->scale = 100;
+    w->shm_fd = -1;
+    snprintf(w->title, sizeof w->title, "%s", title ? title : "");
+    w->mode = c->window_mode ? c->window_mode - 1 : WM_AUTO;
+    w->mobile = w->mode == WM_MOBILE;
+    w->navbar_pref = c->navbar_pref;
+    w->dark = c->dark;
+
+    uint32_t mask = XCB_CW_EVENT_MASK;
+    uint32_t events = XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_FOCUS_CHANGE |
+        XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_KEY_PRESS | XCB_EVENT_MASK_KEY_RELEASE |
+        XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION |
+        XCB_EVENT_MASK_ENTER_WINDOW | XCB_EVENT_MASK_LEAVE_WINDOW | XCB_EVENT_MASK_PROPERTY_CHANGE;
+    w->xwin = xcb_generate_id(xc);
+    xcb_create_window(xc, 24, w->xwin, root_window, 0, 0, w->w, w->h, 0,
+                      XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, mask, &events);
+
+    xcb_change_property(xc, XCB_PROP_MODE_REPLACE, w->xwin, XCB_ATOM_WM_NAME, XCB_ATOM_STRING, 8,
+                        strlen(w->title), w->title);
+    xcb_change_property(xc, XCB_PROP_MODE_REPLACE, w->xwin, atom_net_wm_name, atom_utf8, 8,
+                        strlen(w->title), w->title);
+    const char *cls = "apklayer\0apklayer";
+    xcb_change_property(xc, XCB_PROP_MODE_REPLACE, w->xwin, XCB_ATOM_WM_CLASS, XCB_ATOM_STRING, 8, 17, cls);
+    uint32_t pid = (uint32_t)c->pid;
+    xcb_change_property(xc, XCB_PROP_MODE_REPLACE, w->xwin, atom_net_wm_pid, XCB_ATOM_CARDINAL, 32, 1, &pid);
+    xcb_change_property(xc, XCB_PROP_MODE_REPLACE, w->xwin, atom_wm_delete, XCB_ATOM_ATOM, 32, 1, &atom_wm_delete);
+
+    xcb_size_hints_t hints = { 0 };
+    xcb_icccm_set_wm_size_hints(xc, w->xwin, XCB_ATOM_WM_NORMAL_HINTS, &hints);
+    if (w->mode == WM_MOBILE) {
+        ewmh_state(w->xwin, atom_net_wm_state_max_v, 1);
+        ewmh_state(w->xwin, atom_net_wm_state_max_h, 1);
+    }
+    if (have_present) {
+        w->present_eid = xcb_generate_id(xc);
+        xcb_present_select_input(xc, w->present_eid, w->xwin, XCB_PRESENT_EVENT_MASK_COMPLETE_NOTIFY);
+    }
+    xcb_map_window(xc, w->xwin);
+    xcb_flush(xc);
+    w->mapped = 1;
+
+    if (path && *path) {
+        int fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            struct stat st;
+            if (!fstat(fd, &st) && st.st_size > 0) {
+                void *map = mmap(NULL, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+                if (map != MAP_FAILED) { w->map = map; w->map_len = st.st_size; w->shm_fd = fd; }
+                else close(fd);
+            } else close(fd);
+        }
+    }
+    fprintf(stderr, "[x11-shell] window %d for %s: %dx%d '%s'\n", id, c->pkg, w->w, w->h, w->title);
+    window_send_configure(w);
+}

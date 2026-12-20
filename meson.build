@@ -80,6 +80,7 @@ if not arm32_only
   subdir('deps')
   subdir('runtime/dex2jvm')
   subdir('bridge/shell')
+  subdir('bridge/shell-x11')
   subdir('cli')
 endif
 subdir('bridge/hals/graphics')
