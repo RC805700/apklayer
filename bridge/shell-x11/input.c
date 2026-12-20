@@ -65,7 +65,8 @@ static uint32_t meta(uint16_t state)
 }
 
 static uint16_t last_state;           /* the modifiers of the last input event: the key mapping asks (kb_android_meta) */
-uint32_t kb_android_meta(void) { return meta(last_state); }
+int inject_meta;                      /* test input (testinput.c): modifiers to hold for one mapped key */
+uint32_t kb_android_meta(void) { return meta(last_state) | (uint32_t)inject_meta; }
 
 static void key_event(struct window *w, xcb_key_press_event_t *e, int down)
 {

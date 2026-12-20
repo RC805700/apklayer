@@ -225,6 +225,9 @@ void keymap_window_gone(struct window *w);
 void keymap_overlay_draw(struct window *w, void (*draw)(cairo_t *, int, int, void *), void *ctx);
 void keymap_overlay_png(struct window *w, void (*draw)(cairo_t *, int, int, void *), void *ctx, const char *path);
 void keymap_overlay_forget(struct window *w);
+void keymap_overlay_follow(struct window *w);          /* the app window moved or resized */
+int keymap_overlay_event(xcb_generic_event_t *ev);     /* 1: it was the overlay's Expose */
+extern int inject_meta;                               /* test input: modifiers for the next key (input.c) */
 int window_has_navbar(const struct window *w);
 void window_metrics(struct window *w);
 int window_nav_strip(const struct window *w, int y);   /* y is in the navigation bar strip */

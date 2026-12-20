@@ -137,8 +137,9 @@ try:
         payload = struct.pack("<4i", kind, a, b, c) + b"smoke.app\0" + text
         send(11, payload)
         m = wait_for(115)
-        if not m or struct.unpack("<i", m[1][:4])[0] != 0:
-            fail("test input %d refused" % kind)
+        rc = struct.unpack("<i", m[1][:4])[0] if m else None
+        if rc != 0:
+            fail("test input %d refused (%s)" % (kind, rc))
         return seen[start:]
 
     def touch(msgs, action, finger=None):
@@ -189,6 +190,30 @@ try:
     if not received_fds:
         fail("no navigation bar memfd received")
 
+    # The keymap editor's overlay: Ctrl+F8 opens the editor, which maps an override-redirect
+    # X window (named apklayer-keymap) over the app window; TEST_OVERLAY writes its PNG;
+    # Ctrl+F8 again closes it and the window goes.
+    def overlays():
+        out = subprocess.run(["xwininfo", "-display", display, "-root", "-tree"],
+                             capture_output=True, text=True).stdout
+        if os.environ.get("SHELL_SMOKE_VERBOSE"):
+            print("--- xwininfo ---\n" + out)
+        return sum(1 for line in out.splitlines() if "apklayer-keymap" in line)
+
+    before = overlays()
+    test_input(1, 66, 1, 0x1000)          # Ctrl+F8 down: the editor opens
+    test_input(1, 66, 0, 0x1000)
+    if overlays() != before + 1:
+        fail("the editor's overlay window was not mapped")
+    png = os.path.join(tmp, "overlay.png")
+    test_input(15, 0, 0, 0, text=png.encode())   # TEST_OVERLAY: the editor's PNG
+    if not os.path.exists(png) or os.path.getsize(png) == 0:
+        fail("TEST_OVERLAY wrote no PNG")
+    test_input(1, 66, 1, 0x1000)          # Ctrl+F8 again: the editor closes
+    test_input(1, 66, 0, 0x1000)
+    if overlays() != before:
+        fail("the editor's overlay window stayed after the editor closed")
+
     if 103 not in [t for t, _ in test_input(8, 0, 0, 0)]:   # TEST_CLOSE: CLOSE (103) goes to the app, then TEST_DONE
         fail("no CLOSE after TEST_CLOSE")
 
@@ -202,7 +227,7 @@ finally:
     shell.wait(timeout=2)
     if xvfb: xvfb.wait(timeout=2)
 
-print("OK: CONFIGURE, DMABUF_FRAME/RELEASE (plain, filter- and framegen-flagged), VSYNC, touch/mapped key/close, navbar pixels+press/Back")
+print("OK: CONFIGURE, DMABUF_FRAME/RELEASE (plain, filter- and framegen-flagged), VSYNC, touch/mapped key/close, navbar pixels+press/Back, editor overlay")
 if os.environ.get("SHELL_SMOKE_VERBOSE"):
     shell_log.seek(0)
     print("--- shell log ---\n" + shell_log.read())

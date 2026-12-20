@@ -60,8 +60,13 @@ static int32_t inject(struct window *w, const int32_t *v, const char *text)
         window_focus(w, 1);
         return 0;
     case TEST_KEY: {
-        /* as the real key path (input.c key_event): a mapped key becomes a finger and goes no further */
-        if (keymap_key(w, v[1], v[2])) return 0;
+        /* as the real key path (input.c key_event): a mapped key becomes a finger and goes no further.
+         * c carries modifiers to hold for it (Android meta bits: 0x1000 Ctrl), as the seat's state does. */
+        int saved = inject_meta;
+        inject_meta = v[3];
+        int eaten = keymap_key(w, v[1], v[2]);
+        inject_meta = saved;
+        if (eaten) return 0;
         int32_t uni;
         int32_t code = key_code((uint32_t)v[1], &uni);
         send_msg(W_TARGET(w), MSG_KEY, (int32_t[]){ W_ID(w), v[2] ? 0 : 1, code, uni, 0 }, 5);
@@ -86,6 +91,7 @@ static int32_t inject(struct window *w, const int32_t *v, const char *text)
         xcb_flush(xc);
         return 0;
     case TEST_CLOSE: window_close(w); return 0;
+    case TEST_OVERLAY: return keymap_dump(w, text);   /* the editor's overlay as a PNG (-2: not editing) */
     default: return -3;
     }
 }

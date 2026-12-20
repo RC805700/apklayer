@@ -12,6 +12,7 @@ x11_deps = [
   dependency('xcb-shm'),
   dependency('xcb-xfixes'),
   dependency('xcb-xinput'),
+  dependency('xcb-shape'),
   dependency('xkbcommon'),
   dependency('gio-2.0'),
 ]

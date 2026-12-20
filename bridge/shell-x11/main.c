@@ -149,6 +149,9 @@ static void window_event(xcb_generic_event_t *ev)
             w->shown_lw = e->width;
             window_send_configure(w);
         }
+        if (w) keymap_overlay_follow(w);   /* the editor's overlay sits over the window's content */
+    } else if (type == XCB_EXPOSE) {
+        keymap_overlay_event(ev);
     } else if (type == XCB_CLIENT_MESSAGE) {
         xcb_client_message_event_t *e = (void *)ev;
         struct window *w = window_for_window(e->window);
