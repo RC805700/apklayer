@@ -1,6 +1,10 @@
 /* Frame presentation on X11: the shell's dmabuf/shm buffers become X pixmaps and are
  * shown through Present (DRI3 for zero-copy, an XImage copy where DRI3 is unavailable).
- * Present completion is also the shell's vsync source. */
+ * Present completion is also the shell's vsync source, and it releases the app's
+ * buffer or the render filter's output slot.
+ *
+ * The chain matches bridge/shell/dmabuf.c: window_dmabuf_show tries the render filter
+ * (sharpen_win_show) first and falls back to the app's own buffer (window_dmabuf_attach). */
 #include "x11shell.h"
 #include <xcb/dri3.h>
 #include <xcb/present.h>
@@ -9,10 +13,13 @@
 #define DRM_FORMAT_XRGB8888 0x34325258u
 #define DRM_FORMAT_ARGB8888 0x34325241u
 
-static xcb_gcontext_t gc;
-static uint32_t serial_next = 1;
-struct pending { uint32_t serial; struct window *w; int buf; xcb_pixmap_t pixmap; };
+/* One Present request in flight: the app buffer it showed (released to the app when the
+ * compositor is done), or the render filter's output slot (slot >= 0, released to the pass),
+ * and a temporary pixmap (shm copies) that this side frees on completion. */
+struct pending { uint32_t serial; struct window *w; int buf; int slot; int release_msg; xcb_pixmap_t pixmap; };
 static struct pending pending[64];
+static uint32_t serial_next = 1;
+static xcb_gcontext_t gc;
 
 static xcb_gcontext_t get_gc(void)
 {
@@ -30,21 +37,21 @@ static xcb_pixmap_t blank_pixmap(struct window *w)
     return p;
 }
 
-static void record(uint32_t serial, struct window *w, int buf, xcb_pixmap_t pixmap)
+static void record(uint32_t serial, struct window *w, int buf, int slot, int release_msg, xcb_pixmap_t pixmap)
 {
     for (unsigned i = 0; i < sizeof pending / sizeof *pending; i++)
         if (!pending[i].serial) {
-            pending[i] = (struct pending){ serial, w, buf, pixmap };
+            pending[i] = (struct pending){ serial, w, buf, slot, release_msg, pixmap };
             return;
         }
+    /* too many in flight (a compositor that never answers): drop the oldest */
     if (pending[0].pixmap) xcb_free_pixmap(xc, pending[0].pixmap);
     memmove(pending, pending + 1, sizeof pending - sizeof *pending);
     memset(pending + sizeof pending / sizeof *pending - 1, 0, sizeof *pending);
 }
 
 /* Called by vsync.c on XCB_PRESENT_COMPLETE_NOTIFY: the pixmap is off screen, so the
- * producer may draw into its dmabuf again. pixmap != 0 only for short-lived shm copies;
- * dmabuf pixmaps stay in their slot until a new frame replaces them. */
+ * producer may draw into its dmabuf again (or the render filter reuse its slot). */
 void present_complete(uint32_t serial, uint64_t ust)
 {
     (void)ust;
@@ -53,13 +60,15 @@ void present_complete(uint32_t serial, uint64_t ust)
             struct pending p = pending[i];
             memset(&pending[i], 0, sizeof *pending);
             if (p.pixmap) xcb_free_pixmap(xc, p.pixmap);
-            if (p.w) send_msg(p.w->client, MSG_DMABUF_RELEASE, (int32_t[]){ p.w->id, p.buf }, 2);
+            if (p.slot >= 0) sharpen_win_slot_released(p.w, p.slot);
+            else if (p.w && p.release_msg) send_msg(p.w->client, p.release_msg, (int32_t[]){ p.w->id, p.buf }, 2);
             return;
         }
 }
 
-/* pixmap is owned by the slot (dmabuf, temporary = 0) or by this call (shm, temporary = 1). */
-void window_present(struct window *w, xcb_pixmap_t pixmap, int buf, int temporary, const int32_t *damage)
+/* Shows pixmap for the window. temporary: this call owns the pixmap (a shm copy), freed
+ * on completion. release_msg: MSG_DMABUF_RELEASE / MSG_RELEASE to the app (0: none). */
+static void present_pixmap(struct window *w, xcb_pixmap_t pixmap, int buf, int temporary, int release_msg, const int32_t *damage)
 {
     (void)damage;
     if (!pixmap || !w->mapped) { if (pixmap && temporary) xcb_free_pixmap(xc, pixmap); return; }
@@ -68,13 +77,25 @@ void window_present(struct window *w, xcb_pixmap_t pixmap, int buf, int temporar
         xcb_present_pixmap(xc, w->xwin, pixmap, serial,
                            0, 0, 0, 0, XCB_NONE, XCB_NONE, XCB_NONE,
                            0, 0, 0, 0, 0, NULL);
-        record(serial, w, buf, temporary ? pixmap : 0);
+        record(serial, w, buf, -1, release_msg, temporary ? pixmap : 0);
     } else {
         xcb_copy_area(xc, pixmap, w->xwin, get_gc(), 0, 0, 0, 0, w->w, w->h);
         xcb_flush(xc);
         if (temporary) xcb_free_pixmap(xc, pixmap);
-        send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, buf }, 2);
+        if (release_msg) send_msg(w->client, release_msg, (int32_t[]){ w->id, buf }, 2);
     }
+}
+
+/* The render filter's output slot: the pixmap holds the slot's dmabuf and the slot goes
+ * back to the pass on completion (sharpen_win_x11.c). */
+void window_present_slot(struct window *w, xcb_pixmap_t pixmap, int slot)
+{
+    if (!pixmap || !w->mapped) { if (pixmap) xcb_free_pixmap(xc, pixmap); sharpen_win_slot_released(w, slot); return; }
+    uint32_t serial = serial_next++;
+    xcb_present_pixmap(xc, w->xwin, pixmap, serial,
+                       0, 0, 0, 0, XCB_NONE, XCB_NONE, XCB_NONE,
+                       0, 0, 0, 0, 0, NULL);
+    record(serial, w, -1, slot, 0, pixmap);
 }
 
 /* dmabuf: m[1] buf, m[2] fourcc, m[3] w, m[4] h, m[5] planes, m[6/7] modifier,
@@ -117,6 +138,22 @@ static xcb_pixmap_t copy_dmabuf(struct window *w, const int32_t *m, const int *f
     return p;
 }
 
+/* The app's own buffer, as it is (dmabuf.c window_dmabuf_attach). */
+void window_dmabuf_attach(struct window *w, int buf, const int32_t *damage)
+{
+    if (buf < 0 || buf >= DBUF_MAX || !w->dbufs[buf].valid) return;  /* a stale index: attaching nothing would blank the window */
+    w->framed = 1;
+    w->plain_buf = buf;
+    present_pixmap(w, w->dbufs[buf].pixmap, buf, 0, MSG_DMABUF_RELEASE, damage);
+}
+
+/* The app's buffer through the render filter when it can draw it, else as it is (dmabuf.c window_dmabuf_show). */
+void window_dmabuf_show(struct window *w, int buf, const int32_t *damage)
+{
+    if (sharpen_win_show(w, buf)) return;  /* the render filter: frame generation, when on, takes its pictures */
+    window_dmabuf_attach(w, buf, damage);
+}
+
 void window_dmabuf_frame(struct window *w, const int32_t *m, const int *fds, int nfds)
 {
     int buf = m[1];
@@ -127,20 +164,22 @@ void window_dmabuf_frame(struct window *w, const int32_t *m, const int *fds, int
         if (!p) p = copy_dmabuf(w, m, fds, nfds);
         if (getenv("APKLAYER_DEBUG_INPUT")) fprintf(stderr, "[x11-shell] dmabuf %d: %dx%d fourcc %x mod %llx -> pixmap %u\n",
             buf, m[3], m[4], m[2], (unsigned long long)(((uint64_t)(uint32_t)m[7] << 32) | (uint32_t)m[6]), p);
-        if (w->dbufs[buf].pixmap) xcb_free_pixmap(xc, w->dbufs[buf].pixmap);
+        if (w->dbufs[buf].pixmap) { sharpen_win_forget(w, buf); xcb_free_pixmap(xc, w->dbufs[buf].pixmap); }
         w->dbufs[buf].pixmap = p;
         w->dbufs[buf].valid = p != 0;
         if (p && (m[3] != w->w || m[4] != w->h)) { w->w = m[3]; w->h = m[4]; }
     }
     if (w->dbufs[buf].valid) {
         int32_t damage[4] = { m[16], m[17], m[18], m[19] };
-        window_present(w, w->dbufs[buf].pixmap, buf, 0, damage);
+        sharpen_win_import(w, buf, m, fds, nfds);   /* dups what the filter keeps */
+        window_dmabuf_show(w, buf, damage);
     } else if (nfds > 0) {
         send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, buf }, 2);
     }
 }
 
-/* shm frames (WINDOW_CREATE carries a file of two ARGB buffers) */
+/* shm frames (WINDOW_CREATE carries a file of two ARGB buffers): a wl_buffer's release
+ * is MSG_RELEASE to the app. */
 void window_frame(struct window *w, int buf, const int32_t *damage)
 {
     if (!w->map || !w->mapped) return;
@@ -153,5 +192,5 @@ void window_frame(struct window *w, int buf, const int32_t *damage)
         xcb_image_put(xc, p, get_gc(), img, 0, 0, 0);
         xcb_image_destroy(img);
     }
-    window_present(w, p, buf, 1, damage);
+    present_pixmap(w, p, buf, 1, MSG_RELEASE, damage);
 }

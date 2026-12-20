@@ -99,6 +99,11 @@ try:
     send(8, struct.pack("<20i", *v), [fd])
     if not wait_for(114):
         fail("no DMABUF_RELEASE")
+    # The same frame with the render-filter flag (bit 0 of the flags word): under Xvfb there is
+    # no DRI3, so the filter must fall back to showing the app's own buffer and releasing it.
+    send(8, struct.pack("<21i", *(v + [1])), [fd])
+    if not wait_for(114):
+        fail("no DMABUF_RELEASE from a filtered frame's fallback")
     os.close(fd)
 
     send(7, struct.pack("<i", 1))
@@ -159,4 +164,4 @@ finally:
     shell.wait(timeout=2)
     xvfb.wait(timeout=2)
 
-print("OK: CONFIGURE, DMABUF_FRAME/RELEASE, VSYNC, touch/mapped key/close")
+print("OK: CONFIGURE, DMABUF_FRAME/RELEASE (plain and filter-flagged), VSYNC, touch/mapped key/close")

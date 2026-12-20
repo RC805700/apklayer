@@ -26,7 +26,7 @@ apklayer-shell ──> one Wayland window per app                               
 
 ## What it does
 
-**Hosts and packages.** Linux with a Wayland or X11 session (`XDG_SESSION_TYPE=x11` picks the X11 backend: windows, DRI3/Present frames, keyboard, mouse, XI2 touch/pen, pointer capture, Maliit IME, rich clipboard, gamepads and the key mapping; Halium gralloc remains Wayland-only — `docs/PLAN.md`). arm64 hosts run arm64 apps natively; x86_64 hosts run arm64 apps through the Berberis translator and armeabi-v7a apps through a Dynarmic-based arm32 path, with x86-64-v3 libraries picked at launch where the CPU has them (`docs/X86_64.md`, `docs/ARM32.md`). No root and no kernel module: binder is apklayer's own userspace binder (the kernel's is an option). No VM, no container, no Android system image.
+**Hosts and packages.** Linux with a Wayland or X11 session (`XDG_SESSION_TYPE=x11` picks the X11 backend: windows, DRI3/Present frames, keyboard, mouse, XI2 touch/pen, pointer capture, Maliit IME, rich clipboard, gamepads, the key mapping and the render filter; frame generation and Halium gralloc remain Wayland-only — `docs/PLAN.md`). arm64 hosts run arm64 apps natively; x86_64 hosts run arm64 apps through the Berberis translator and armeabi-v7a apps through a Dynarmic-based arm32 path, with x86-64-v3 libraries picked at launch where the CPU has them (`docs/X86_64.md`, `docs/ARM32.md`). No root and no kernel module: binder is apklayer's own userspace binder (the kernel's is an option). No VM, no container, no Android system image.
 
 | Package | For |
 |---|---|

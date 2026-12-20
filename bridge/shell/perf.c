@@ -1,7 +1,11 @@
 /* APKLAYER_SHELL_PERF=1: the shell thread's own cost, logged every 5 s while something happens: how long each main-loop turn kept the thread busy
  * (poll's return to the next poll: what input and every other window wait behind), and the pointer motion events sent to apps. A measuring aid. */
 #include <time.h>
+#ifdef APKLAYER_SHELL_X11
+#include "x11shell.h"
+#else
 #include "shell.h"
+#endif
 
 static int on = -1;
 static double t_begin, t_report, busy_sum, busy_max;

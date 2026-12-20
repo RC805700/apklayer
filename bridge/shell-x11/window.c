@@ -53,6 +53,8 @@ void window_output_px(const struct window *w, int lw, int lh, int *ow, int *oh)
     *oh = (lh * scale + 99) / 100;
 }
 
+int window_scale(const struct window *w) { (void)w; return output_scale > 0 ? output_scale : 100; }
+
 /* The Android density bucket nearest the screen's real dpi (mobile.c's rule: a handheld panel gets its physical density,
  * a monitor 160 * the UI scale). */
 int x11_display_density(void)
@@ -95,6 +97,7 @@ void window_send_configure(struct window *w)
     window_metrics(w);
     int32_t v[10] = { w->id, cw, ch, scale, x11_display_density(), w->nav_h, w->mobile, output_w * 100 / scale, output_h * 100 / scale, w->ime_px };
     w->shown_lw = cw;
+    w->cfg_w = cw; w->cfg_h = ch;
     w->w = pw; w->h = ph;
     send_msg(W_TARGET(w), MSG_CONFIGURE, v, 10);
     send_msg(W_TARGET(w), MSG_DISPLAY, (int32_t[]){ output_refresh_mhz }, 1);
@@ -219,6 +222,7 @@ void window_destroy(struct window *w)
         if (pointer_focus == w) pointer_focus = NULL;
         if (keyboard_focus == w) keyboard_focus = NULL;
     }
+    sharpen_win_destroy(w);   /* its helper threads and slots before the buffers they read */
     for (int i = 0; i < DBUF_MAX; i++)
         if (w->dbufs[i].pixmap) xcb_free_pixmap(xc, w->dbufs[i].pixmap);
     if (w->map) munmap(w->map, w->map_len);

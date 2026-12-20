@@ -1,0 +1,600 @@
+/* The window side of the upscale pass (sharpen.h) on X11: the same logic as bridge/shell/sharpen_win.c
+ * (a window whose app asked for the filter is shown through sharpen.c's output ring), with the output
+ * slots presented as DRI3 pixmaps through Present instead of wl_buffers. The slot is released when
+ * Present's CompleteNotify arrives (present.c calls sharpen_win_slot_released), which stands in for
+ * wl_buffer.release. No compositor dmabuf feedback exists on X11: the pass makes LINEAR output
+ * buffers, which DRI3 always imports. Frame generation (framegen.c) stays Wayland-only for now: its
+ * fgwin entry points are stubs, so a window with the filter runs the FSR/neural pass alone. */
+#include <pthread.h>
+#include <string.h>
+#include <poll.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
+#include "x11shell.h"
+#include <xcb/dri3.h>
+
+#ifdef HAVE_SHARPEN
+#include "sharpen.h"
+
+#define OUT_SLOTS 16  /* SLOTS in sharpen.c (apklayer patch: 8 before frame generation, 12 before it drew ahead) */
+#define DRM_FORMAT_XRGB8888 0x34325258u
+enum { S_NONE, S_PREPARING, S_READY, S_OFF };
+
+struct kept {  /* one app buffer's dmabuf, until the pass can import it */
+    int valid, n, w, h;
+    int fd[4];
+    uint32_t fourcc, stride[4], offset[4];
+    uint64_t modifier;
+};
+
+struct swin {
+    struct sharpen *s;
+    struct kept kept[DBUF_MAX];
+    int w[DBUF_MAX], h[DBUF_MAX];  /* the app's buffers' sizes, once imported */
+    int state;
+    pthread_t thread;
+    int thread_done, thread_rc;
+    struct kept sample;             /* the first buffer, for the helper (its own dups) */
+    int said_ok, said_fail, said_skip, ok_n, fail_n;
+    long long pending_ms;           /* when the waiting frame started to wait (the watchdog in sharpen_win_poll) */
+    int pending;                    /* an app buffer waiting for a free output buffer (-1: none; held back until it is drawn) */
+    int keep;                       /* the buffer being shown again is the compositor's already: not given back here */
+    struct window *win;
+    /* the neural window's render thread: one job at a time (wstate: 0 idle, 1 posted, 2 running, 3 done) */
+    pthread_t wthread;
+    pthread_mutex_t wm;
+    pthread_cond_t wc;
+    int wstarted, wquit, wstate;
+    int jbuf, jnocap, jow, joh, jrc, jslot, jfresh, jdead, jkeep, jcaptured, jgave;  /* jnocap: draw the snapshot already taken (no app buffer); jcaptured: the GPU has copied the app's buffer, jgave: it went back to the app */
+    int snap_wait, snap_retry, swow, swoh;  /* a captured frame waits for a free output buffer (all are with the compositor); retry: a slot was freed while a job ran */
+    float jsh;
+    int queued;                     /* the newest frame that arrived while a job ran or a frame was in flight (-1: none) */
+    /* the FSR frame in flight (apklayer patch): submitted on the main thread, committed when its fence signals (sharpen_win_poll), never waited for */
+    int fence_fd, f_buf, f_slot, f_fresh, f_ow, f_oh, f_keep, f_dead;
+    long long f_ms;
+};
+
+/* The render thread wakes the main loop through this eventfd when the GPU has copied the app's buffer and when a job is done (apklayer patch): the loop
+ * polled every 2 ms while a job ran, which added 0-2 ms to each filtered commit and to each buffer going back to the app (140-410 wakeups/s on mp100).
+ * APKLAYER_SHARPEN_WAKEFD=0: the 2 ms poll as before. */
+static int wake_fd = -1;
+
+/* What the main loop polls (sharpen_win_fd): an epoll set of the eventfd and the fences of the frames in flight, so main.c polls one fd. */
+static int ep = -1;
+
+static void ep_ctl(int op, int fd)
+{
+    if (ep < 0 && op == EPOLL_CTL_ADD) ep = epoll_create1(EPOLL_CLOEXEC);
+    struct epoll_event e = { .events = EPOLLIN, .data.fd = fd };
+    if (ep >= 0 && fd >= 0) epoll_ctl(ep, op, fd, &e);
+}
+
+static void wake_main(void)
+{
+    if (wake_fd >= 0) { uint64_t one = 1; if (write(wake_fd, &one, sizeof one) < 0) { /* full (never in practice): the loop is awake anyway */ } }
+}
+
+/* the environment's debug knobs, read once (this runs per frame) */
+static int debug_on(void) { static int v = -1; if (v < 0) v = getenv("APKLAYER_RUNTIME_DEBUG") != NULL; return v; }
+static int dump_on(void) { static int v = -1; if (v < 0) v = getenv("APKLAYER_SHARPEN_DUMP") && !getenv("APKLAYER_SHARPEN_DUMP_SEQ"); return v; }
+
+static void kept_close(struct kept *k)
+{
+    for (int i = 0; i < k->n && i < 4; i++) if (k->fd[i] >= 0) close(k->fd[i]);
+    memset(k, 0, sizeof *k);
+}
+
+static void give_back(struct window *w, int buf, const char *why)
+{
+    if (debug_on()) fprintf(stderr, "[shell] render filter: release buffer %d (%s)\n", buf, why);
+    send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, buf }, 2);
+}
+
+static void job_post(struct swin *sw, int buf, int nocap, int ow, int oh, float sh);
+
+/* 1: a bw x bh buffer is the window's own picture, nothing to resample (ow x oh: the window's pixels). The app sizes its buffers as content size x scale
+ * percent, truncated (vdisplay, AppHost); the compositor rounds content size x 120ths / 120: at 125, 150, 175 or 225 % an odd size is a pixel apart, which
+ * sent every frame of such a window through the whole pass for a 1 px stretch (850x391 @225%: 1912x879 -> 1913x880). A rounded percent (117 %) is more. */
+static int own_pixels(const struct window *w, int bw, int bh, int ow, int oh)
+{
+    int lw = w->cfg_w > 0 ? w->cfg_w : w->w, lh = w->cfg_h > 0 ? w->cfg_h : w->h, s = window_scale(w);
+    return (abs(bw - ow) <= 1 && abs(bh - oh) <= 1) || (bw == lw * s / 100 && bh == lh * s / 100);
+}
+
+/* The compositor is done with output slot `slot` (X11: Present's CompleteNotify for the pixmap
+ * that showed it, present.c). Stands in for the Wayland wl_buffer.release path. */
+void sharpen_win_slot_released(struct window *w, int slot)
+{
+    struct swin *sw = w ? w->sharp : NULL;
+    if (!sw || !sw->s || slot < 0 || slot >= OUT_SLOTS) return;
+    static int n_rel;
+    sharpen_slot_release(sw->s, slot);
+    if (debug_on()) fprintf(stderr, "[shell] %s: render filter: compositor released slot %d (%d)\n", w->title, slot, ++n_rel);
+    if (sw->snap_wait && sw->wstarted) {  /* a captured frame waits for an output buffer */
+        if (sw->wstate == 0) { sw->snap_wait = 0; job_post(sw, -1, 1, sw->swow, sw->swoh, 0); }
+        else sw->snap_retry = 1;
+    }
+    if (sw->pending >= 0) {  /* the newest frame waited for a free output buffer: draw it now (as the app's own if the pass cannot) */
+        int buf = sw->pending;
+        sw->pending = -1;
+        static const int32_t whole[4] = { 0, 0, INT32_MAX, INT32_MAX };
+        if (debug_on()) fprintf(stderr, "[shell] %s: render filter: the waiting frame (buffer %d) is drawn\n", w->title, buf);
+        window_dmabuf_show(w, buf, whole);
+    }
+}
+
+static void *prepare_thread(void *arg)
+{
+    struct swin *sw = arg;
+    struct kept *k = &sw->sample;
+    sw->thread_rc = sharpen_prepare(sw->s, k->fourcc, k->w, k->h, k->n, k->fd, k->stride, k->offset, k->modifier);
+    __atomic_store_n(&sw->thread_done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static int import_kept(struct swin *sw, int buf)
+{
+    struct kept *k = &sw->kept[buf];
+    if (!k->valid) return -1;
+    int rc = sharpen_import(sw->s, buf, k->fourcc, k->w, k->h, k->n, k->fd, k->stride, k->offset, k->modifier);
+    if (rc == 0) { sw->w[buf] = k->w; sw->h[buf] = k->h; }
+    kept_close(k);
+    return rc;
+}
+
+static void *render_thread(void *arg)
+{
+    struct swin *sw = arg;
+    pthread_mutex_lock(&sw->wm);
+    for (;;) {
+        while (!sw->wquit && sw->wstate != 1) pthread_cond_wait(&sw->wc, &sw->wm);
+        if (sw->wquit) break;
+        sw->wstate = 2;
+        int buf = sw->jbuf, nocap = sw->jnocap, ow = sw->jow, oh = sw->joh;
+        float sh = sw->jsh;
+        pthread_mutex_unlock(&sw->wm);
+        int slot = -1, fresh = 0, rc;
+        if (nocap) rc = sharpen_render_snapshot(sw->s, 0, ow, oh, sh, &slot, &fresh);
+        else if (sharpen_neural_capture(sw->s, buf, ow, oh, 0) == 0) {  /* the app's buffer is copied: the main loop gives it back before the network runs */
+            __atomic_store_n(&sw->jcaptured, 1, __ATOMIC_RELEASE);
+            wake_main();  /* the main loop gives the app's buffer back now */
+            rc = sharpen_render_snapshot(sw->s, 0, ow, oh, sh, &slot, &fresh);
+        } else rc = sharpen_render(sw->s, buf, ow, oh, sh, &slot, &fresh);  /* the neural pass cannot take this frame: the usual pass, with the buffer held */
+        pthread_mutex_lock(&sw->wm);
+        sw->jrc = rc; sw->jslot = slot; sw->jfresh = fresh;
+        sw->wstate = 3;
+        wake_main();
+    }
+    pthread_mutex_unlock(&sw->wm);
+    return NULL;
+}
+
+static int worker_start(struct swin *sw)
+{
+    if (sw->wstarted) return 0;
+    const char *wenv = getenv("APKLAYER_SHARPEN_WAKEFD");
+    if (wake_fd < 0 && !(wenv && !strcmp(wenv, "0"))) { wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK); ep_ctl(EPOLL_CTL_ADD, wake_fd); }
+    pthread_mutex_init(&sw->wm, NULL);
+    pthread_cond_init(&sw->wc, NULL);
+    if (pthread_create(&sw->wthread, NULL, render_thread, sw) != 0) return -1;
+    sw->wstarted = 1;
+    return 0;
+}
+
+static void worker_stop(struct swin *sw)
+{
+    if (!sw->wstarted) return;
+    pthread_mutex_lock(&sw->wm);
+    sw->wquit = 1;
+    pthread_cond_signal(&sw->wc);
+    pthread_mutex_unlock(&sw->wm);
+    pthread_join(sw->wthread, NULL);
+    sw->wstarted = 0;
+}
+
+static void job_post(struct swin *sw, int buf, int nocap, int ow, int oh, float sh)
+{
+    pthread_mutex_lock(&sw->wm);
+    sw->jbuf = buf; sw->jnocap = nocap; sw->jow = ow; sw->joh = oh; sw->jsh = sh; sw->jdead = 0; sw->jkeep = nocap ? 1 : sw->keep; sw->jcaptured = 0; sw->jgave = 0; sw->snap_wait = 0; sw->wstate = 1;  /* keep: the buffer shown again is the compositor's already, never given back */
+    pthread_cond_signal(&sw->wc);
+    pthread_mutex_unlock(&sw->wm);
+}
+
+/* Show output slot `slot` of the window (no app-buffer give-back): its dmabuf becomes a DRI3 pixmap,
+ * presented through Present; the slot is released when the completion comes back. Returns 0, -1 when
+ * the slot has no dmabuf (the slot is released then). Shared by the FSR present (commit_slot) and,
+ * later, by a frame-generation present. */
+static int attach_slot(struct window *w, struct swin *sw, int slot, int fresh, int ow, int oh)
+{
+    (void)fresh;
+    struct sharpen_out o;
+    if (sharpen_slot_info(sw->s, slot, &o) < 0) { sharpen_slot_release(sw->s, slot); return -1; }
+    xcb_pixmap_t p = xcb_generate_id(xc);
+    xcb_void_cookie_t ck = xcb_dri3_pixmap_from_buffers_checked(xc, p, w->xwin, 1, o.w, o.h, o.stride, o.offset,
+                                                               0, 0, 0, 0, 0, 0, 24, 32, o.modifier, &o.fd);
+    xcb_generic_error_t *err = xcb_request_check(xc, ck);
+    close(o.fd);
+    if (err) {
+        free(err);
+        if (!sw->said_fail++) fprintf(stderr, "[shell] %s: render filter: DRI3 refused the output buffer\n", w->title);
+        sharpen_slot_release(sw->s, slot);
+        return -1;
+    }
+    w->framed = 1;
+    w->plain_buf = -1;  /* what is on screen is the filter's picture */
+    window_present_slot(w, p, slot);
+    (void)ow; (void)oh;
+    return 0;
+}
+
+/* the output slot `slot` holds the filtered frame of app buffer `buf`: its wl_buffer is made (a new slot) and shown, then the app's buffer goes back */
+static void commit_slot(struct window *w, struct swin *sw, int buf, int slot, int fresh, int ow, int oh, int keep)
+{
+    if (fgwin_picture(w, slot, fresh, ow, oh)) {  /* frame generation takes the filtered picture (it blends filtered pictures): the app's buffer goes back as usual */
+        if (sw->pending == buf) sw->pending = -1;
+        if (!keep) give_back(w, buf, "drawn (frame generation)");
+        return;
+    }
+    if (attach_slot(w, sw, slot, fresh, ow, oh) < 0) {  /* keep: on screen already, or (a neural snapshot) back with the app: not attached again */
+        fprintf(stderr, "[shell] %s: render filter: no output dmabuf\n", w->title);
+        static const int32_t whole[4] = { 0, 0, INT32_MAX, INT32_MAX };
+        if (!keep) window_dmabuf_attach(w, buf, whole);
+        return;
+    }
+    if (sw->pending == buf) sw->pending = -1;
+    static int n_commit;
+    if (debug_on()) fprintf(stderr, "[shell] %s: render filter: commit %d (buffer %d, slot %d, %s)\n", w->title, ++n_commit, buf, slot, keep ? "kept" : "given back");
+    if (dump_on() && (n_commit <= 3 || n_commit % 25 == 0)) {  /* a test aid: what the compositor was given (PPM) */
+        char path[300];
+        unsigned char *px = malloc((size_t)ow * oh * 4);
+        snprintf(path, sizeof path, "%s/commit-%04d.ppm", getenv("APKLAYER_SHARPEN_DUMP"), n_commit);
+        FILE *f = px && sharpen_readback(sw->s, slot, px) == 0 ? fopen(path, "wb") : NULL;
+        if (f) {
+            fprintf(f, "P6\n%d %d\n255\n", ow, oh);
+            for (int y = 0; y < oh; y++) for (int x = 0; x < ow; x++) fwrite(px + ((size_t)y * ow + x) * 4, 1, 3, f);
+            fclose(f);
+        }
+        free(px);
+    }
+    if (!keep) give_back(w, buf, "drawn");  /* the pass is done: it no longer reads the app's buffer (the sink holds six acquired buffers at most) */
+}
+
+/* the frame in flight is drawn (its fence signalled, main loop): shown, its app buffer given back, the newest frame that came meanwhile drawn next */
+static void flight_done(struct window *w, struct swin *sw)
+{
+    static const int32_t whole[4] = { 0, 0, INT32_MAX, INT32_MAX };
+    ep_ctl(EPOLL_CTL_DEL, sw->fence_fd);
+    close(sw->fence_fd);
+    sw->fence_fd = -1;
+    sharpen_render_done(sw->s);
+    if (sw->f_dead) sharpen_slot_release(sw->s, sw->f_slot);  /* the app destroyed the buffer meanwhile: nothing to show or give back */
+    else commit_slot(w, sw, sw->f_buf, sw->f_slot, sw->f_fresh, sw->f_ow, sw->f_oh, sw->f_keep);
+    if (sw->queued >= 0 && !(sw->wstarted && sw->wstate != 0)) {
+        int b = sw->queued;
+        sw->queued = -1;
+        if (!sharpen_win_show(w, b) && w->configured) window_dmabuf_attach(w, b, whole);
+    }
+}
+
+/* a finished job of the render thread (main loop) */
+static void job_done(struct window *w, struct swin *sw)
+{
+    static const int32_t whole[4] = { 0, 0, INT32_MAX, INT32_MAX };
+    pthread_mutex_lock(&sw->wm);
+    int buf = sw->jbuf, ow = sw->jow, oh = sw->joh, rc = sw->jrc, slot = sw->jslot, fresh = sw->jfresh, dead = sw->jdead, keep = sw->jkeep, captured = sw->jcaptured, gave = sw->jgave;
+    sw->wstate = 0;
+    pthread_mutex_unlock(&sw->wm);
+    if (dead) {  /* the app destroyed the buffer meanwhile: nothing to show or give back */
+        if (rc == 0) sharpen_slot_release(sw->s, slot);
+    } else if (rc == -2 && captured) {  /* the frame is a snapshot: it waits for a free output buffer, the app's buffer is not needed any more */
+        if (!gave && !keep) give_back(w, buf, "captured");
+        sw->snap_wait = 1; sw->swow = ow; sw->swoh = oh;
+        if (sw->snap_retry) { sw->snap_retry = 0; sw->snap_wait = 0; job_post(sw, -1, 1, ow, oh, 0); return; }
+    } else if (rc == -2) {  /* all output buffers are with the compositor: this frame is drawn at the next release */
+        if (sw->pending != buf) sw->pending_ms = now_ms();
+        sw->pending = buf;
+    } else if (rc < 0) {
+        sw->fail_n++;
+        if (!sw->said_fail++) fprintf(stderr, "[shell] %s: render filter: the pass could not draw %dx%d -> %dx%d (shown as it is)\n", w->title, sw->w[buf], sw->h[buf], ow, oh);
+        /* a captured buffer that already went back to the app is the app's again (it may be drawing into it): not shown, or the compositor would show a frame
+         * being drawn and its release would hand the buffer back a second time */
+        if (w->configured && !(captured && gave)) window_dmabuf_attach(w, buf, whole);
+    } else {
+        if (!sw->said_ok++) fprintf(stderr, "[shell] %s: render filter: %dx%d -> %dx%d\n", w->title, sw->w[buf], sw->h[buf], ow, oh);
+        sw->ok_n++;
+        if (debug_on() && (sw->ok_n + sw->fail_n) % 50 == 0) fprintf(stderr, "[shell] %s: render filter: %d frames filtered, %d shown as they are\n", w->title, sw->ok_n, sw->fail_n);
+        commit_slot(w, sw, buf, slot, fresh, ow, oh, keep || (captured && gave));
+        if (captured && !gave && !keep) { /* given back by commit_slot: keep == 0 here */ }
+    }
+    if (sw->queued >= 0) {  /* the newest frame that came in meanwhile */
+        int b = sw->queued;
+        sw->queued = -1;
+        if (!sharpen_win_show(w, b) && w->configured) window_dmabuf_attach(w, b, whole);
+    }
+}
+
+void sharpen_win_import(struct window *w, int buf, const int32_t *m, const int *fds, int nfds)
+{
+    if (!(w->filter || fgwin_want(w)) || !have_dri3 || nfds < 1 || buf < 0 || buf >= DBUF_MAX) return;  /* the output is handed on as DRI3 pixmaps */
+    struct swin *sw = w->sharp;
+    if (!sw) {
+        sw = w->sharp = calloc(1, sizeof *sw);
+        if (!sw) return;
+        sw->win = w;
+        sw->pending = -1;
+        sw->queued = -1;
+        sw->fence_fd = -1;
+        sw->s = sharpen_open();
+        if (!sw->s) { sw->state = S_OFF; return; }
+        sharpen_accept(sw->s, NULL, 0);  /* no compositor feedback on X11: LINEAR output buffers, which DRI3 always imports */
+    }
+    if (sw->state == S_OFF) return;
+    if (sw->pending == buf) sw->pending = -1;  /* the app made a new buffer of this index (a resize): the waiting frame is gone */
+    struct kept *k = &sw->kept[buf];
+    kept_close(k);
+    k->valid = 1; k->n = nfds > 4 ? 4 : nfds; k->w = m[3]; k->h = m[4]; k->fourcc = (uint32_t)m[2];
+    k->modifier = ((uint64_t)(uint32_t)m[7] << 32) | (uint32_t)m[6];
+    for (int i = 0; i < k->n; i++) { k->fd[i] = dup(fds[i]); k->stride[i] = (uint32_t)m[8 + i]; k->offset[i] = (uint32_t)m[12 + i]; }
+    if (sw->state == S_READY && import_kept(sw, buf) < 0) {
+        fprintf(stderr, "[shell] %s: render filter: the GPU could not import a buffer of the app (shown as it is)\n", w->title);
+        sw->w[buf] = 0;
+    }
+}
+
+/* The first frame that needs a resample starts the helper, which prepares the pass from that buffer while frames go the normal way. A window shown at its
+ * own pixels never builds it (an EGL context, the shaders: ~100 ms and tens of MB in the shell for each window). */
+static void prepare_start(struct swin *sw, int buf)
+{
+    struct kept *k = &sw->kept[buf], *s = &sw->sample;
+    *s = *k;
+    for (int i = 0; i < s->n; i++) s->fd[i] = dup(k->fd[i]);
+    sw->thread_done = 0;
+    if (pthread_create(&sw->thread, NULL, prepare_thread, sw) == 0) sw->state = S_PREPARING;
+    else { kept_close(s); sw->state = S_OFF; }
+}
+
+/* the main loop: the helper may be done; then the kept buffers are imported and the frame on screen is shown again through the pass */
+void sharpen_win_poll(void)
+{
+    if (wake_fd >= 0) { uint64_t v; if (read(wake_fd, &v, sizeof v) < 0) { /* nothing new (EAGAIN) */ } }  /* drained before the states are read: a later job wakes the next poll */
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        struct window *w = &windows[i];
+        struct swin *sw = w->client ? w->sharp : NULL;
+        if (w->client) fgwin_poll(w);  /* framegen's tween in flight: commit it when its fence signals */
+        if (sw && sw->wstarted && !sw->jgave && !sw->jkeep && __atomic_load_n(&sw->jcaptured, __ATOMIC_ACQUIRE) && __atomic_load_n(&sw->wstate, __ATOMIC_ACQUIRE) >= 2 && !sw->jdead) { give_back(w, sw->jbuf, "captured"); sw->jgave = 1; }
+        if (sw && sw->wstarted && __atomic_load_n(&sw->wstate, __ATOMIC_ACQUIRE) == 3) job_done(w, sw);
+        if (sw && sw->fence_fd >= 0) {  /* the frame in flight: drawn (or the GPU hung for a second: shown as it is then) */
+            struct pollfd pf = { sw->fence_fd, POLLIN, 0 };
+            if (poll(&pf, 1, 0) > 0 || now_ms() - sw->f_ms > 1000) flight_done(w, sw);
+        }
+        /* watchdog: a frame waiting for a free output buffer for over 100 ms (the compositor releases late or not at all) is shown as the app's own, so the app never stalls */
+        if (sw && sw->state == S_READY && sw->pending >= 0 && w->configured && now_ms() - sw->pending_ms > 100) {
+            static const int32_t whole[4] = { 0, 0, INT32_MAX, INT32_MAX };
+            int b = sw->pending;
+            sw->pending = -1;
+            if (debug_on()) fprintf(stderr, "[shell] %s: render filter: no output buffer for 100 ms, buffer %d shown as it is\n", w->title, b);
+            window_dmabuf_attach(w, b, whole);
+            continue;
+        }
+        if (!sw || sw->state != S_PREPARING || !__atomic_load_n(&sw->thread_done, __ATOMIC_ACQUIRE)) continue;
+        pthread_join(sw->thread, NULL);
+        kept_close(&sw->sample);
+        if (sw->thread_rc < 0) {
+            fprintf(stderr, "[shell] %s: render filter off: no GPU takes the app's buffers\n", w->title);
+            sw->state = S_OFF;
+            if (sw->pending >= 0 && w->configured) { static const int32_t whole[4] = { 0, 0, INT32_MAX, INT32_MAX }; int b = sw->pending; sw->pending = -1; window_dmabuf_attach(w, b, whole); }
+            continue;
+        }
+        sw->state = S_READY;
+        int ok = 0;
+        for (int b = 0; b < DBUF_MAX; b++) if (sw->kept[b].valid && import_kept(sw, b) == 0) ok++;
+        if (debug_on()) fprintf(stderr, "[shell] %s: render filter ready: %d buffers imported\n", w->title, ok);
+        if (ok && sw->pending >= 0 && w->configured) {  /* the newest frame that waited for the pass */
+            static const int32_t whole[4] = { 0, 0, INT32_MAX, INT32_MAX };
+            int b = sw->pending;
+            sw->pending = -1;
+            window_dmabuf_show(w, b, whole);
+        } else if (ok && w->plain_buf >= 0 && w->configured) {  /* the picture on screen is the app's own buffer: it goes through the pass now */
+            static const int32_t whole[4] = { 0, 0, INT32_MAX, INT32_MAX };
+            sw->keep = 1;
+            window_dmabuf_show(w, w->plain_buf, whole);
+            sw->keep = 0;
+        }
+        if (sw->pending >= 0 && w->configured) {  /* no buffer could be imported: the waiting frame is shown as it is */
+            static const int32_t whole[4] = { 0, 0, INT32_MAX, INT32_MAX };
+            int b = sw->pending;
+            sw->pending = -1;
+            window_dmabuf_attach(w, b, whole);
+        }
+    }
+}
+
+/* the poll timeout the main loop needs while a helper runs (ms, -1: none) */
+int sharpen_win_timeout(void)
+{
+    for (int i = 0; i < MAX_WINDOWS; i++)
+        if (windows[i].client && windows[i].sharp && ((struct swin *)windows[i].sharp)->wstate != 0 && wake_fd < 0) return 2;  /* a render thread job is in flight: look again soon (with the eventfd it wakes the loop itself) */
+    for (int i = 0; i < MAX_WINDOWS; i++)
+        if (windows[i].client && ((windows[i].sharp && ((struct swin *)windows[i].sharp)->fence_fd >= 0) || fgwin_busy(&windows[i]))) return 1000;  /* the fence wakes the loop; this is the hung-GPU watchdog (FSR and framegen) */
+    for (int i = 0; i < MAX_WINDOWS; i++)
+        if (windows[i].client && windows[i].sharp && (((struct swin *)windows[i].sharp)->state == S_PREPARING || ((struct swin *)windows[i].sharp)->pending >= 0)) return 25;
+    return -1;
+}
+
+int sharpen_win_fd(void) { return ep; }
+
+/* the size of the app's buffer buf once imported: 0, or -1 */
+int sharpen_win_buf_size(struct window *w, int buf, int *bw, int *bh)
+{
+    struct swin *sw = w->sharp;
+    if (!sw || buf < 0 || buf >= DBUF_MAX || sw->w[buf] <= 0) return -1;
+    *bw = sw->w[buf]; *bh = sw->h[buf];
+    return 0;
+}
+
+/* the sharpness: FSR 1's RCAS constant exp2(-stops) of the app's render-sharpness: off 0 (no sharpening), low 1 stop (0.5), medium 0.2 stops (0.87, the reference's default), high 0 stops (1, the sharpest the reference allows) */
+float sharpen_win_sharpness(const struct window *w)
+{
+    static const float lvl[5] = { 0.8706f, 0.0f, 0.5f, 0.8706f, 1.0f };
+    return lvl[w->sharpl >= 0 && w->sharpl <= 4 ? w->sharpl : 0];
+}
+
+/* frame generation (framegen.c) rides this same sharpen instance, output-slot ring and epoll */
+struct sharpen *sharpen_win_ready(struct window *w, int a, int b)
+{
+    struct swin *sw = w->sharp;
+    if (!sw || sw->state != S_READY || !sw->s) return NULL;
+    if (a < 0 || a >= DBUF_MAX || b < 0 || b >= DBUF_MAX) return NULL;
+    if (sw->w[a] <= 0 || sw->w[b] <= 0) return NULL;  /* both imported into s->in[] */
+    return sw->s;
+}
+
+int sharpen_win_commit_blend(struct window *w, int slot, int fresh, int ow, int oh)
+{
+    struct swin *sw = w->sharp;
+    if (!sw || !sw->s || slot < 0 || slot >= OUT_SLOTS) return -1;
+    return attach_slot(w, sw, slot, fresh, ow, oh);  /* a framegen blend never gives an app buffer back: framegen owns their lifetime */
+}
+
+/* the window's GLES sharpen instance while the pass is ready (frame generation over filtered pictures), else NULL */
+struct sharpen *sharpen_win_sharpen(struct window *w)
+{
+    struct swin *sw = w->sharp;
+    return sw && sw->state == S_READY ? sw->s : NULL;
+}
+
+/* Output slot `slot` has a new buffer that was never attached (frame generation keeps fresh slots
+ * as blend sources instead of showing them). No wl_buffer is cached on X11: the pixmap lives only
+ * until its Present completion, so there is nothing to drop. */
+void sharpen_win_slot_unbind(struct window *w, int slot) { (void)w; (void)slot; }
+
+void sharpen_win_ep_add(int fd) { ep_ctl(EPOLL_CTL_ADD, fd); }
+void sharpen_win_ep_del(int fd) { ep_ctl(EPOLL_CTL_DEL, fd); }
+
+/* 1: the buffer was shown through the pass (the app's own goes back at once: the compositor never holds it) */
+int sharpen_win_show(struct window *w, int buf)
+{
+    struct swin *sw = w->sharp;
+    if (sw && sw->pending >= 0 && sw->pending != buf) {  /* a newer frame arrived: the waiting one must not be drawn over it later, whichever way the new one is shown (review finding) */
+        give_back(w, sw->pending, "replaced by a newer frame");
+        sw->pending = -1;
+    }
+    if (sw && sw->fence_fd >= 0 && buf >= 0 && buf < DBUF_MAX) {  /* a frame is in flight: only the newest one waits, drawn when that one is shown (frames stay in order) */
+        if (sw->queued >= 0 && sw->queued != buf) give_back(w, sw->queued, "replaced while the pass runs");
+        sw->queued = buf;
+        return 1;
+    }
+    if ((w->filter || fgwin_want(w)) && sw && sw->state == S_NONE && !w->turn && buf >= 0 && buf < DBUF_MAX && sw->kept[buf].valid) {
+        int lw = w->cfg_w > 0 ? w->cfg_w : w->w, lh = w->cfg_h > 0 ? w->cfg_h : w->h, ow, oh;
+        window_output_px(w, lw, lh, &ow, &oh);
+        /* frame generation needs the pass's GLES instance also where nothing is resampled (the app's own pixels, or the filter off; apklayer patch) */
+        if (ow > 0 && oh > 0 && (!own_pixels(w, sw->kept[buf].w, sw->kept[buf].h, ow, oh) || fgwin_want(w))) prepare_start(sw, buf);
+    }
+    if (w->filter && sw && sw->state == S_PREPARING && !w->turn && w->plain_buf >= 0 && buf >= 0 && buf < DBUF_MAX && sw->kept[buf].valid) {
+        /* the helper is still starting the pass and the window already shows something: only the newest frame waits (the others go back at once), so the
+         * compositor never holds a pile of the app's buffers (the sink wedges at seven acquired). It is drawn through the pass when that is ready. */
+        int lw = w->cfg_w > 0 ? w->cfg_w : w->w, lh = w->cfg_h > 0 ? w->cfg_h : w->h, ow, oh;
+        window_output_px(w, lw, lh, &ow, &oh);
+        if (ow > 0 && oh > 0 && !own_pixels(w, sw->kept[buf].w, sw->kept[buf].h, ow, oh)) {
+            if (sw->pending >= 0 && sw->pending != buf) give_back(w, sw->pending, "replaced while the pass starts");
+            sw->pending = buf;
+            return 1;
+        }
+    }
+    if (!w->filter || !sw || sw->state != S_READY || w->turn || buf < 0 || buf >= DBUF_MAX || sw->w[buf] <= 0) {
+        if (w->filter && sw && sw->state == S_READY && !sw->said_skip++)
+            fprintf(stderr, "[shell] %s: render filter skipped: %s\n", w->title, w->turn ? "turned window" : "buffer not imported");
+        return 0;
+    }
+    int lw = w->cfg_w > 0 ? w->cfg_w : w->w, lh = w->cfg_h > 0 ? w->cfg_h : w->h, ow, oh;
+    window_output_px(w, lw, lh, &ow, &oh);
+    if (ow <= 0 || oh <= 0 || own_pixels(w, sw->w[buf], sw->h[buf], ow, oh)) return 0;  /* the window's own pixels: nothing to resample */
+    if (fgwin_upscales(w) && sw->w[buf] <= ow && sw->h[buf] <= oh) return 0;  /* frame generation at the game's size, the filter after it on each picture (framegen.c) */
+    if (sharpen_gave_up(sw->s, ow, oh) && !(sw->wstarted && sw->wstate != 0)) return 0;  /* no output buffer at this size or over the time budget: shown as it is, no job, no capture */
+    int slot = -1, fresh = 0;
+    if (sw->pending >= 0 && sw->pending != buf) {  /* a newer frame replaces the waiting one */
+        give_back(w, sw->pending, "replaced before it was drawn");
+        sw->pending = -1;
+    }
+    float sh = sharpen_win_sharpness(w);
+    if (w->neural && worker_start(sw) == 0) {  /* the neural pass: off the main thread. The pass itself falls back to FSR 1 where the network is unavailable. */
+        sharpen_set_neural(sw->s, 1);
+        if (sw->wstate != 0) {  /* a job is running: only the newest frame waits */
+            if (sw->queued >= 0 && sw->queued != buf) give_back(w, sw->queued, "replaced while the pass runs");
+            sw->queued = buf;
+        } else job_post(sw, buf, 0, ow, oh, sh);
+        return 1;
+    }
+    sharpen_set_neural(sw->s, w->neural);
+    sharpen_set_fast(sw->s, w->fast);
+    static int async = -1;  /* APKLAYER_SHARPEN_ASYNC=0: wait for the GPU on this thread as before (a test knob) */
+    if (async < 0) { const char *e = getenv("APKLAYER_SHARPEN_ASYNC"); async = !(e && !strcmp(e, "0")); }
+    int fence = -1;
+    double pt0 = perf_now();
+    int rc = async ? sharpen_render_async(sw->s, buf, ow, oh, sh, &slot, &fresh, &fence) : sharpen_render(sw->s, buf, ow, oh, sh, &slot, &fresh);
+    perf_filter(pt0);
+    if (rc == -2) { if (sw->pending != buf) sw->pending_ms = now_ms(); sw->pending = buf; return 1; }  /* all output buffers are with the compositor: this frame is drawn at the next release */
+    if (rc < 0) {
+        sw->fail_n++;
+        if (!sw->said_fail++) fprintf(stderr, "[shell] %s: render filter: the pass could not draw %dx%d -> %dx%d (shown as it is)\n", w->title, sw->w[buf], sw->h[buf], ow, oh);
+        return 0;
+    }
+    if (!sw->said_ok++) fprintf(stderr, "[shell] %s: render filter: %dx%d -> %dx%d\n", w->title, sw->w[buf], sw->h[buf], ow, oh);
+    sw->ok_n++;
+    if (debug_on() && (sw->ok_n + sw->fail_n) % 50 == 0) fprintf(stderr, "[shell] %s: render filter: %d frames filtered, %d shown as they are\n", w->title, sw->ok_n, sw->fail_n);
+    if (fence >= 0) {  /* submitted: committed by sharpen_win_poll when the GPU is done, the thread goes back to input and the other windows */
+        sw->fence_fd = fence; sw->f_buf = buf; sw->f_slot = slot; sw->f_fresh = fresh; sw->f_ow = ow; sw->f_oh = oh; sw->f_keep = sw->keep; sw->f_dead = 0; sw->f_ms = now_ms();
+        ep_ctl(EPOLL_CTL_ADD, fence);
+        return 1;
+    }
+    commit_slot(w, sw, buf, slot, fresh, ow, oh, sw->keep);
+    return 1;
+}
+
+void sharpen_win_new_frame(struct window *w, int buf) { (void)w; (void)buf; }
+
+void sharpen_win_forget(struct window *w, int buf)
+{
+    struct swin *sw = w->sharp;
+    if (!sw || buf < 0 || buf >= DBUF_MAX) return;
+    if (sw->pending == buf) sw->pending = -1;
+    if (sw->queued == buf) sw->queued = -1;
+    if (sw->wstarted && sw->wstate != 0 && sw->jbuf == buf) sw->jdead = 1;  /* its job is in flight: the result is dropped */
+    if (sw->fence_fd >= 0 && sw->f_buf == buf) sw->f_dead = 1;
+    kept_close(&sw->kept[buf]);
+    if (sw->state == S_READY) { sharpen_forget(sw->s, buf); sw->w[buf] = sw->h[buf] = 0; }
+}
+
+void sharpen_win_destroy(struct window *w)
+{
+    struct swin *sw = w->sharp;
+    if (!sw) return;
+    if (sw->state == S_PREPARING) { pthread_join(sw->thread, NULL); kept_close(&sw->sample); }
+    worker_stop(sw);
+    if (sw->fence_fd >= 0) { ep_ctl(EPOLL_CTL_DEL, sw->fence_fd); close(sw->fence_fd); sw->fence_fd = -1; }
+    for (int i = 0; i < DBUF_MAX; i++) kept_close(&sw->kept[i]);
+    if (sw->s) sharpen_close(sw->s);
+    free(sw);
+    w->sharp = NULL;
+}
+
+#else  /* built without EGL/GBM/GLES */
+void sharpen_win_import(struct window *w, int buf, const int32_t *m, const int *fds, int nfds) { (void)w; (void)buf; (void)m; (void)fds; (void)nfds; }
+void sharpen_win_poll(void) {}
+int sharpen_win_timeout(void) { return -1; }
+int sharpen_win_fd(void) { return -1; }
+int sharpen_win_show(struct window *w, int buf) { (void)w; (void)buf; return 0; }
+void sharpen_win_new_frame(struct window *w, int buf) { (void)w; (void)buf; }
+void sharpen_win_forget(struct window *w, int buf) { (void)w; (void)buf; }
+void sharpen_win_destroy(struct window *w) { (void)w; }
+struct sharpen *sharpen_win_ready(struct window *w, int a, int b) { (void)w; (void)a; (void)b; return 0; }
+int sharpen_win_buf_size(struct window *w, int buf, int *bw, int *bh) { (void)w; (void)buf; (void)bw; (void)bh; return -1; }
+int sharpen_win_commit_blend(struct window *w, int slot, int fresh, int ow, int oh) { (void)w; (void)slot; (void)fresh; (void)ow; (void)oh; return -1; }
+struct sharpen *sharpen_win_sharpen(struct window *w) { (void)w; return 0; }
+float sharpen_win_sharpness(const struct window *w) { (void)w; return 0; }
+void sharpen_win_slot_unbind(struct window *w, int slot) { (void)w; (void)slot; }
+void sharpen_win_ep_add(int fd) { (void)fd; }
+void sharpen_win_ep_del(int fd) { (void)fd; }
+void sharpen_win_slot_released(struct window *w, int slot) { (void)w; (void)slot; }
+#endif

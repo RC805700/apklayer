@@ -239,6 +239,8 @@ int main(int argc, char **argv)
         clipboard_pollfds(pfd + n); n += CLIPBOARD_FDS;
         int ime_timeout = ime_pollfds(pfd + n); n += IME_FDS;
         gamepad_pollfds(pfd + n);  n += GAMEPAD_FDS;
+        int sfd = sharpen_win_fd();  /* the render filter's epoll set (fences, the render thread's eventfd) */
+        if (sfd >= 0) pfd[n++] = (struct pollfd){ .fd = sfd, .events = POLLIN };
         int cbase = n;
         for (int i = 0; i < MAX_CLIENTS; i++) {
             if (clients[i].fd < 0) continue;
@@ -247,6 +249,7 @@ int main(int argc, char **argv)
         }
         int timeout = vsync_timeout();
         { int kt = keymap_timeout(); if (kt >= 0 && (timeout < 0 || kt < timeout)) timeout = kt; }   /* timed fingers of the key mapping */
+        { int st = sharpen_win_timeout(); if (st >= 0 && (timeout < 0 || st < timeout)) timeout = st; }  /* the render filter's helper */
         if (ime_timeout >= 0 && (timeout < 0 || ime_timeout < timeout)) timeout = ime_timeout;
         display_refresh_poll();
         if (poll(pfd, (nfds_t)n, timeout) < 0 && errno != EINTR) break;
@@ -295,6 +298,7 @@ int main(int argc, char **argv)
         ime_dispatch(pfd + 2 + CLIPBOARD_FDS);
         gamepad_dispatch(pfd + 2 + CLIPBOARD_FDS + IME_FDS);
         keymap_tick();
+        sharpen_win_poll();   /* the filter's helper thread and fences */
         vsync_due();
         for (int i = cbase; i < n; i++) {
             if (who[i]->fd >= 0 && (pfd[i].revents & POLLOUT)) client_flush(who[i]);

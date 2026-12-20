@@ -101,8 +101,12 @@ struct window {
     struct client *client;
     int id, w, h;               /* w,h: pixels of the shown buffer */
     int shown_lw;               /* logical width those w pixels are shown at */
-    int client_w, client_h;     /* last content size the app was told (CONFIGURE) */
+    int client_w, client_h;     /* the window's content size in physical pixels */
+    int cfg_w, cfg_h;           /* the logical content size the app was told (CONFIGURE) */
     int scale;                  /* app scale, percent (100 on X11 unless overridden) */
+    int turn;                   /* always 0: no display rotation on X11 */
+    int framed;                 /* a frame was presented */
+    int plain_buf;              /* the app buffer on screen as it is (-1: the filter's picture) */
     int configured;
     int mapped;
     int mobile;
@@ -131,7 +135,7 @@ struct window {
     int shm_slot;
     int pending_damage[4];
     int32_t pending_ddamage[4];
-    void *sharp;                /* reserved: the render filter is Wayland/GBM-only for now */
+    void *sharp;                /* the render filter's state (sharpen_win_x11.c) */
 };
 
 #define W_TARGET(w) ((w)->proxy ? (w)->proxy : (w)->client)
@@ -216,7 +220,38 @@ void window_to_app(const struct window *w, int *x, int *y);
 void window_close(struct window *w);
 void window_focus(struct window *w, int focused);
 void window_present(struct window *w, xcb_pixmap_t pixmap, int buf, int temporary, const int32_t *damage);
+void window_present_slot(struct window *w, xcb_pixmap_t pixmap, int slot);
 void present_complete(uint32_t serial, uint64_t ust);
+void window_dmabuf_show(struct window *w, int buf, const int32_t *damage);
+void window_dmabuf_attach(struct window *w, int buf, const int32_t *damage);
+int window_scale(const struct window *w);
+
+/* the render filter (sharpen_win_x11.c): the Wayland shell's interface */
+void sharpen_win_import(struct window *w, int buf, const int32_t *m, const int *fds, int nfds);
+void sharpen_win_poll(void);
+int sharpen_win_timeout(void);
+int sharpen_win_fd(void);
+int sharpen_win_show(struct window *w, int buf);
+void sharpen_win_new_frame(struct window *w, int buf);
+void sharpen_win_forget(struct window *w, int buf);
+void sharpen_win_destroy(struct window *w);
+int sharpen_win_buf_size(struct window *w, int buf, int *bw, int *bh);
+int sharpen_win_commit_blend(struct window *w, int slot, int fresh, int ow, int oh);
+struct sharpen *sharpen_win_sharpen(struct window *w);
+struct sharpen *sharpen_win_ready(struct window *w, int a, int b);
+float sharpen_win_sharpness(const struct window *w);
+void sharpen_win_slot_unbind(struct window *w, int slot);
+void sharpen_win_ep_add(int fd);
+void sharpen_win_ep_del(int fd);
+void sharpen_win_slot_released(struct window *w, int slot);
+
+/* frame generation: Wayland-only for now (stubbed on X11) */
+int fgwin_want(const struct window *w);
+int fgwin_set(const struct window *w);
+int fgwin_picture(struct window *w, int slot, int fresh, int ow, int oh);
+void fgwin_poll(struct window *w);
+int fgwin_busy(struct window *w);
+int fgwin_upscales(const struct window *w);
 
 void input_init(void);
 void input_events(xcb_generic_event_t *ev);
@@ -269,5 +304,12 @@ int ime_inject(struct window *w, const char *text, int preedit);
 void activate_message(const uint8_t *p, uint32_t len);
 void test_input(struct client *c, const uint8_t *p, uint32_t len);
 long long now_ms(void);
+
+/* the shell thread's own cost (bridge/shell/perf.c, APKLAYER_SHELL_PERF=1) */
+void perf_turn_begin(void);
+void perf_turn_end(void);
+void perf_motion(int sent);
+double perf_now(void);
+void perf_filter(double t0);
 
 #endif
