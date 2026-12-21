@@ -529,6 +529,11 @@ public:
                               manager::Preview p = manager::parsePreview(r.out);
                               if (!p.label.empty()) row->label = slint::SharedString(p.label);
                               if (access(icon.c_str(), R_OK) == 0) row->icon = slint::Image::load_from_path(slint::SharedString(icon));
+                              else {  // no icon in the APK (an adaptive one inspect does not decode): the installed app's
+                                  auto apps = ui_->global<Backend>().get_apps();
+                                  for (int i = 0; apps && i < apps->row_count(); i++)
+                                      if (auto a = apps->row_data(i); a && std::string(a->package) == next.package) { row->icon = a->icon; break; }
+                              }
                               waydroidMeta[next.package] = {row->label, row->icon};
                               model->set_row_data(next.row, *row);
                           }
@@ -793,7 +798,7 @@ int main(int argc, char** argv) {
     else cli.instance = defaultInstance(cli);
     std::string shot, app, dialog;
     std::vector<std::string> input, expect;
-    int width = 0, height = 0, page = 0, scroll = 0, dark = -1, waitRefreshes = 0, refreshes = 0;
+    int width = 0, height = 0, page = 0, scroll = 0, dark = -1, waitRefreshes = 0, refreshes = 0, settleMs = 600;
     bool firstRun = false, share = false, waitPreview = false;
     std::vector<std::string> files;  // opened with the manager from the desktop
     for (int i = 1; i < argc; i++) {
@@ -804,6 +809,7 @@ int main(int argc, char** argv) {
         else if (a == "--size" && more && sscanf(argv[++i], "%dx%d", &width, &height) == 2) {}
         else if (a == "--page" && more) page = atoi(argv[++i]);
         else if (a == "--scroll" && more) scroll = atoi(argv[++i]);
+        else if (a == "--settle" && more) settleMs = atoi(argv[++i]);  // ms before the picture: for what fills in asynchronously
         else if (a == "--app" && more) app = argv[++i];
         else if (a == "--dialog" && more) dialog = argv[++i];
         else if (a == "--dark" || a == "--light") dark = a == "--dark";
@@ -858,7 +864,7 @@ int main(int argc, char** argv) {
         slint::quit_event_loop();
     };
     // the dialogs fade in over their first 50 ms (material Dialog): the picture is taken once they settled
-    auto settled = [&] { slint::Timer::single_shot(std::chrono::milliseconds(600), take); };
+    auto settled = [&] { slint::Timer::single_shot(std::chrono::milliseconds(settleMs), take); };
     slint::Timer::single_shot(std::chrono::milliseconds(100), [&] {
         // the theme once the window has its own (the system's) scheme, which it would otherwise replace
         if (dark >= 0 && dark != ui->get_is_dark()) ui->invoke_toggle_theme();
