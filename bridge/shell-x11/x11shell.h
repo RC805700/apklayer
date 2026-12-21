@@ -202,6 +202,7 @@ void window_expose(struct window *w);
 void window_dmabuf_frame(struct window *w, const int32_t *m, const int *fds, int nfds);
 void window_gralloc_frame(struct window *w, const int32_t *m, uint32_t len, const int *fds, int nfds);
 void window_gamemode(int on);
+int gamemode_wanted(void);
 void window_attach_input(struct client *c, int own_id, const char *title);
 void window_drop_proxy(struct client *c);
 void window_request_size(struct window *w, int lw, int lh);
@@ -331,6 +332,7 @@ int keymap_abs(struct window *w, int code, int value, int fd);
 void *ime_context(void);   /* ime.c: the shared GMainContext of the D-Bus IME frontends (a GMainContext *) */
 void text_input_enable(struct window *w, int enable);
 void text_input_surrounding(struct window *w, int cursor, int anchor, const char *text, size_t len);
+void text_input_cursor(struct window *w, int x, int top, int bottom);
 void maliit_surrounding(struct window *w, int cursor, int anchor, const char *text, size_t len);
 /* ibus.c: the ibus input method (used instead of Maliit when ibus runs on the session bus) */
 int ibus_available(void);

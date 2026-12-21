@@ -8,6 +8,19 @@ void window_gamemode(int on)
         if (windows[i].xwin) window_set_fullscreen(&windows[i], on);
 }
 
+/* bridge/shell/window.c's game mode check, used by the shared keymap.c: gamescope or `apklayer gamemode`. */
+int gamemode_wanted(void)
+{
+    return getenv("GAMESCOPE_WAYLAND_DISPLAY") != NULL || getenv("APKLAYER_GAMEMODE") != NULL;
+}
+
+/* bridge/shell/textinput.c's cursor rectangle (text-input-v3, used by the shared client.c): the X11 input methods
+ * (Maliit, ibus, fcitx5) do not take one yet. */
+void text_input_cursor(struct window *w, int x, int top, int bottom)
+{
+    (void)w; (void)x; (void)top; (void)bottom;
+}
+
 
 /* Message: {utf8 window title "\0" utf8 xdg-activation token or ""}. On X11 we
  * approximate xdg_activation_v1 with EWMH _NET_ACTIVE_WINDOW. */
