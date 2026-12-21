@@ -268,7 +268,6 @@ export component AppsPage {
     in property <bool> two-pane;
     in-out property <bool> detail-open;     // compact: the detail covers the list
     callback confirm(kind: string, target: string);
-    callback waydroid();                   // the Waydroid import dialog (app.slint)
     property <bool> show-detail: Backend.has-current-app && (root.two-pane || root.detail-open || Backend.pad-level == 1);
     property <bool> show-list: root.two-pane || !root.show-detail;
 
@@ -297,13 +296,6 @@ holder2 := Rectangle {
                     FilterChip { text: "Installed"; checked <=> Backend.show-installed; }
                     FilterChip { text: "System"; checked <=> Backend.show-system; }
                     FilterChip { text: "Add-ons"; checked <=> listpane.show-addons; }
-                }
-
-                if Backend.waydroid-available : HorizontalLayout {
-                    padding: MaterialStyleMetrics.padding_8;
-                    spacing: MaterialStyleMetrics.spacing_8;
-                    alignment: start;
-                    TonalButton { text: "From Waydroid…"; accessible-label: "From Waydroid"; clicked => { root.waydroid(); } }
                 }
 
                 if !listpane.show-addons && !listpane.compact : TextField {
