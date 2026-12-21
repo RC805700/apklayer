@@ -1,5 +1,5 @@
 ## 2026-12-21: X11 shell: the app's dialogs float over it (transient hints)
-- A second window is marked as a dialog now: `WM_TRANSIENT_FOR` points at the package's existing window or - for the platform's own dialogs (`apklayer.installer`'s permission prompts, a client of their own package) - at the focused window, with `_NET_WM_WINDOW_TYPE_DIALOG`. Without them a tiling WM made the permission prompt a second tile beside the app instead of showing it over it.
+- A second window is marked as a dialog now: `WM_TRANSIENT_FOR` points at the package's existing window or - for the platform's own dialogs (`apklayer.installer`'s permission prompts, a client of their own package) - at the focused window, with `_NET_WM_WINDOW_TYPE_DIALOG`. The type is set even when no parent is known: i3 (`manage.c`) floats on DIALOG/UTILITY/TOOLBAR/SPLASH or MODAL alone, and `WM_TRANSIENT_FOR` adds the focus/stacking relationship. Without them a tiling WM made the permission prompt a second tile beside the app instead of showing it over it.
 - `tests/x11/shell-smoke.py`: a second window of the same package and an `apklayer.installer` window both get `WM_TRANSIENT_FOR` and the DIALOG type.
 
 ## 2026-12-21: tools/import-waydroid.sh: Waydroid apps and their data into an apklayer instance

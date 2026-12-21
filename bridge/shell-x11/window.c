@@ -271,11 +271,15 @@ void window_create(struct client *c, int id, int width, int height, const char *
     /* A window of a package that already has one is a dialog over it (Android's permission
      * prompt and the like): a tiling WM needs WM_TRANSIENT_FOR and the dialog type, or it
      * makes it a second tile beside the app. The platform's own dialogs (the installer's
-     * permission prompts) belong to no app window: they go over the focused one. */
+     * permission prompts) belong to no app window: they go over the focused one.
+     * The type alone already floats a dialog in i3 (manage.c: DIALOG/UTILITY/TOOLBAR/
+     * SPLASH, or MODAL); WM_TRANSIENT_FOR adds the focus/stacking relationship, so it is
+     * set whenever a parent is known, but the type never depends on finding one. */
     xcb_window_t parent = 0;
     for (int i = 0; i < MAX_WINDOWS; i++)
         if (windows[i].xwin && windows[i].client && !strcmp(windows[i].client->pkg, c->pkg)) { parent = windows[i].xwin; break; }
     if (!parent && !strcmp(c->pkg, "apklayer.installer") && keyboard_focus) parent = keyboard_focus->xwin;
+    int dialog = parent || !strcmp(c->pkg, "apklayer.installer");
 
     uint32_t mask = XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK;
     uint32_t values[2] = { screen->black_pixel, XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_FOCUS_CHANGE |
