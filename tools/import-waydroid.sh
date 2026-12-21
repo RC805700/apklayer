@@ -77,7 +77,10 @@ has_data() {
 }
 if [ "$LIST" = 1 ]; then
     for p in $(all_pkgs); do
-        if has_data "$p"; then printf '%s\thas data\n' "$p"; else printf '%s\tapk only\n' "$p"; fi
+        apk=$(ls "$WD"/app/~~*/"$p"-*/base.apk 2>/dev/null | head -1)
+        [ -n "$apk" ] || apk=$(ls "$WD"/app/~~*/"$p"-*/*.apk 2>/dev/null | head -1)
+        if has_data "$p"; then d="has data"; else d="apk only"; fi
+        printf '%s\t%s\t%s\n' "$p" "$d" "$apk"
     done
     exit 0
 fi

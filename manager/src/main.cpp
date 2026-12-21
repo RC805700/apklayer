@@ -98,6 +98,9 @@ std::string defaultInstance(const Cli& cli) {
     return "default";
 }
 
+// one Waydroid app whose name and icon are still to be read from its APK: the model row, then the APK
+struct WaydroidFill { size_t row; std::string package, apk; };
+
 class Manager {
 public:
     Manager(slint::ComponentHandle<AppWindow> ui, Cli cli) : ui_(ui), cli_(std::move(cli)) {
@@ -488,16 +491,54 @@ public:
         later([script, instance = cli_.instance] { return manager::runProgram({script, "--instance", instance, "--list"}); },
               [this](const Result& r) {
                   auto model = std::make_shared<slint::VectorModel<WaydroidEntry>>();
+                  std::vector<WaydroidFill> todo;
+                  size_t index = 0;
                   for (const auto& row : manager::parseRows(r.out)) {
                       if (row.empty()) continue;
                       WaydroidEntry e;
                       e.package = slint::SharedString(row[0]);
+                      e.label = slint::SharedString(row[0]);  // until its APK is read
                       e.has_data = row.size() > 1 && row[1] == "has data";
+                      if (auto known = waydroidMeta.find(row[0]); known != waydroidMeta.end()) { e.label = known->second.first; e.icon = known->second.second; }
+                      else if (row.size() > 2 && !row[2].empty()) todo.push_back({index, row[0], row[2]});
                       model->push_back(e);
+                      index++;
                   }
                   ui_->global<Backend>().set_waydroid_apps(model);
                   if (r.status != 0) message(r.err.empty() ? "Could not list Waydroid's apps" : summary(r));
+                  fillWaydroid(model, std::move(todo));
               });
+    }
+
+    // Each Waydroid app's name and icon from its APK (`apklayer inspect`), four at a time on threads:
+    // the list shows them as they come. A package is read once per manager run (waydroidMeta).
+    void fillWaydroid(const std::shared_ptr<slint::VectorModel<WaydroidEntry>>& model, std::vector<WaydroidFill> todo) {
+        auto queue = std::make_shared<std::vector<WaydroidFill>>(std::move(todo));
+        auto active = std::make_shared<int>(0);
+        auto pump = std::make_shared<std::function<void()>>();
+        *pump = [this, model, queue, active, pump] {
+            while (*active < 4 && !queue->empty()) {
+                WaydroidFill next = queue->front();
+                queue->erase(queue->begin());
+                ++*active;
+                std::string icon = std::string(getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp") + "/apklayer-waydroid-" + std::to_string(getpid()) + "-" + std::to_string(next.row) + ".png";
+                later([cli = cli_, apk = next.apk, icon] { unlink(icon.c_str()); return cli.run({"inspect", apk, icon}); },
+                      [this, model, next, icon, active, pump](const Result& r) {
+                          std::optional<WaydroidEntry> row = model->row_data(next.row);
+                          if (row && r.status == 0) {
+                              manager::Preview p = manager::parsePreview(r.out);
+                              if (!p.label.empty()) row->label = slint::SharedString(p.label);
+                              if (access(icon.c_str(), R_OK) == 0) row->icon = slint::Image::load_from_path(slint::SharedString(icon));
+                              waydroidMeta[next.package] = {row->label, row->icon};
+                              model->set_row_data(next.row, *row);
+                          }
+                          unlink(icon.c_str());
+                          --*active;
+                          (*pump)();
+                      });
+            }
+        };
+        (*pump)();
     }
 
     // the import's log in the dialog: the whole log (the box scrolls, following its end)
@@ -537,6 +578,8 @@ public:
 
 private:
     std::vector<std::string> queue_;
+    // the Waydroid apps' names and icons by package: read once per run (a dialog reopen is instant)
+    std::map<std::string, std::pair<slint::SharedString, slint::Image>> waydroidMeta;
 
     void nextFile() {
         if (queue_.empty()) return;

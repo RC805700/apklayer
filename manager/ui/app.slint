@@ -269,13 +269,23 @@ export component AppWindow inherits MaterialWindow {
             ScrollView {
                 min-height: 200px;  // the dialog sizes to its minimum: the list needs one
                 VerticalLayout {
+                    spacing: MaterialStyleMetrics.spacing_8;  // a little air between the apps
                     for app in Backend.waydroid-apps : HorizontalLayout {
                         spacing: MaterialStyleMetrics.spacing_12;
+                        alignment: center;
+                        if app.icon.width > 0 : Rectangle {
+                            width: 40px;
+                            height: 40px;
+                            border-radius: MaterialStyleMetrics.border_radius_8;
+                            clip: true;
+                            Image { width: 100%; height: 100%; source: app.icon; image-fit: contain; }
+                        }
                         VerticalLayout {
                             horizontal-stretch: 1;
                             alignment: center;
-                            MaterialText { text: app.package; style: MaterialTypography.body_large; color: MaterialPalette.on_surface; overflow: elide; }
-                            MaterialText { text: app.has-data ? "with its data" : "APK only"; style: MaterialTypography.body_small; color: MaterialPalette.on_surface_variant; }
+                            MaterialText { text: app.label; style: MaterialTypography.body_large; color: MaterialPalette.on_surface; overflow: elide; }
+                            MaterialText { text: app.package + (app.has-data ? " · with its data" : " · APK only"); style: MaterialTypography.body_small;
+                                           color: MaterialPalette.on_surface_variant; overflow: elide; }
                         }
                         TonalButton { text: "Import"; accessible-label: "Import " + app.package; enabled: !Backend.waydroid-running;
                                       clicked => { Backend.waydroid-import(app.package); } }
