@@ -131,6 +131,9 @@ static void present_pixmap(struct window *w, xcb_pixmap_t pixmap, int bw, int bh
         pixmap = fit_pixmap(w, pixmap, bw, bh, temporary);
         temporary = 1;
     }
+    /* mapped on the first frame: the window appears with content instead of staying black
+     * through the app's boot (the WM then tiles it and both it and the display resize) */
+    if (!w->mapped) { xcb_map_window(xc, w->xwin); w->mapped = 1; }
     uint32_t serial = serial_next++;
     if (have_present) {
         xcb_present_pixmap(xc, w->xwin, pixmap, serial,

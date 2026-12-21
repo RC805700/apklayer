@@ -95,10 +95,16 @@ void window_send_configure(struct window *w)
     int cw = pw * 100 / scale;
     int ch = ph * 100 / scale;
     window_metrics(w);
-    int32_t v[10] = { w->id, cw, ch, scale, x11_display_density(), w->nav_h, w->mobile, output_w * 100 / scale, output_h * 100 / scale, w->ime_px };
+    int32_t v[10] = { W_ID(w), cw, ch, scale, x11_display_density(), w->nav_h, w->mobile, output_w * 100 / scale, output_h * 100 / scale, w->ime_px };
     w->shown_lw = cw;
     w->cfg_w = cw; w->cfg_h = ch;
     send_msg(W_TARGET(w), MSG_CONFIGURE, v, 10);
+    /* the display's owner (the app's window process, vdisplay) needs the window's size too: it composes
+     * the app's layers into the output, so a size it never hears leaves SurfaceFlinger scaling the app
+     * into the old one (the "dpi changed" look on a window resize). As geometry.c on Wayland: the
+     * window's own id, and the turn the app is composed at (always 0 on X11). */
+    if (w->proxy)
+        send_msg(w->client, MSG_CONFIGURE, (int32_t[]){ w->id, cw, ch, scale, x11_display_density(), w->nav_h, w->mobile, output_w * 100 / scale, output_h * 100 / scale, w->ime_px, w->turn }, 11);
     send_msg(W_TARGET(w), MSG_DISPLAY, (int32_t[]){ output_refresh_mhz }, 1);
     w->configured = 1;
     nav_update(w);   /* the bar the display composes, at the new size (nav.c) */
@@ -293,9 +299,9 @@ void window_create(struct client *c, int id, int width, int height, const char *
         w->present_eid = xcb_generate_id(xc);
         xcb_present_select_input(xc, w->present_eid, w->xwin, XCB_PRESENT_EVENT_MASK_COMPLETE_NOTIFY);
     }
-    xcb_map_window(xc, w->xwin);
     xcb_flush(xc);
-    w->mapped = 1;
+    /* not mapped here: present.c maps the window on its first frame, so it appears with content
+     * instead of staying black through the app's boot */
 
     if (path && *path) {
         int fd = open(path, O_RDONLY | O_CLOEXEC);
