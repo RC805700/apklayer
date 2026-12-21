@@ -262,8 +262,11 @@ export component AppWindow inherits MaterialWindow {
                     }
                 }
             }
-            if Backend.waydroid-output != "" : ScrollView {
+            if Backend.waydroid-output != "" : log-scroll := ScrollView {
                 height: 90px;  // the log's lines wrap: a fixed box, or the dialog grows past the screen
+                // the log grows downward and the newest lines matter: follow its end (scrolling up
+                // to older lines stays until the next line arrives)
+                changed content_height => { self.content_y = -max(0px, self.content_height - self.height); }
                 MaterialText { max-width: 420px; wrap: word-wrap; text: Backend.waydroid-output; style: MaterialTypography.body_small;
                                color: MaterialPalette.on_surface_variant; }
             }

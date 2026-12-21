@@ -1,6 +1,6 @@
 ## 2026-12-21: manager: the Waydroid import in the GUI
 - The Apps page has "From Waydroid…" (shown when the import tool is installed): a dialog lists Waydroid's apps (package, and whether it has data), each with an Import that brings the APK and its data into the selected instance, shows the import's log while it runs and refreshes the app list when it ends. `tools/import-waydroid.sh` is installed with apklayer (`share/apklayer/tools`) and gained `--list` (rows: package, `has data` or `apk only`).
-- The log keeps only its last 5 lines and sits in a 90 px scroll box (its lines wrap: unconstrained it grew the dialog past the screen, the list's minimum 200 px), so the dialog fits a 511 px window.
+- The log keeps every line in a 90 px scroll box that follows its end (its lines wrap: unconstrained it grew the dialog past the screen); the list's minimum is 200 px, so the dialog fits a 511 px window and the full log stays scrollable.
 - The manager's screenshot mode runs scripted clicks one at a time and waits up to 5 s for each target, so a click can follow a dialog's asynchronously loaded list; the Waydroid dialog's list is a ScrollView with a minimum height (the dialog sizes to its minimum, and the list's default minimum was one row).
 
 ## 2026-12-21: X11 shell: a shm window is repainted when the server drops its content

@@ -488,13 +488,10 @@ public:
               });
     }
 
-    // the import's log in the dialog: the last lines only, or the dialog grows with every line
+    // the import's log in the dialog: the whole log (the box scrolls, following its end)
     void logWaydroid(const std::string& line) {
         auto& b = ui_->global<Backend>();
-        std::string text = std::string(b.get_waydroid_output()) + line + "\n";
-        int lines = static_cast<int>(std::count(text.begin(), text.end(), '\n'));
-        while (lines > 5) { text.erase(0, text.find('\n') + 1); lines--; }
-        b.set_waydroid_output(slint::SharedString(text));
+        b.set_waydroid_output(slint::SharedString(std::string(b.get_waydroid_output()) + line + "\n"));
     }
 
     void importWaydroid(const std::string& package) {
