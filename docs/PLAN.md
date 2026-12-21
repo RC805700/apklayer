@@ -12,6 +12,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - No cached app processes. Always-on only for push.
 
 ## Bugs
+- App startup speed: a heavy arm64 app (Ajax PRO, 2026-12-21) takes ~29 s to its first window. `-Dapklayer.perf` marks on the owner's x86_64 desktop: app class loader 3.3 s, hub registration 2.1 s, the app's own Application.onCreate 16.2 s (its native libraries through the translator - libajax-uclw-lib.so alone 7 s - WebRTC, Realm, Crashlytics), activity resumed 3.4 s, first frame draw 4.5 s (HWUI "Davey! 4516 ms"). Lite translation is no win (onCreate 14.5 s but loader 4.3 s); the spare JVM was taken (target received 0 ms). Investigate what our side can make faster: the class loader build, the hub registration, the first frame. Ajax PRO is maybe the heaviest case; measure a mid-size app too.
 - videoview passes on the MacBook with APKLAYER_GPU=renderD129 (AMD LINEAR path, 2026-12-16); the test does not assert which GPU ran.
 - Frame generation: first picture of a pair 13-15 ms at 1080p is GPU work (ZeroFG 6 + GL passes 3-4 + CPU 2 ms); only a cheaper flow would shrink it.
 - 25 stale dbus-daemon sessions on the MacBook (owner's).
