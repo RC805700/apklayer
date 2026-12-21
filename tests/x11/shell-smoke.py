@@ -21,7 +21,7 @@ if not display:
 tmp = tempfile.mkdtemp(prefix="apklayer-x11-smoke-")
 rt = os.path.join(tmp, "rt")
 os.makedirs(os.path.join(rt, "apklayer"))
-env = dict(os.environ, DISPLAY=display, XDG_RUNTIME_DIR=rt, APKLAYER_TEST_INPUT="1",
+env = dict(os.environ, DISPLAY=display, XDG_RUNTIME_DIR=rt, APKLAYER_TEST_INPUT="1", APKLAYER_DEBUG_INPUT="1",
            XDG_CONFIG_HOME=os.path.join(tmp, "config"))   # the key mapping's profile files
 xvfb = None
 if not use_display:
@@ -107,13 +107,13 @@ try:
         fail("no CONFIGURE 320x240")
 
     fd = os.memfd_create("smoke-dmabuf")
-    os.ftruncate(fd, 64 * 64 * 4)
-    os.write(fd, b"\x00\x00\xff\x00" * (64 * 64))
+    os.ftruncate(fd, 320 * 240 * 4)
+    os.write(fd, b"\x00\x00\xff\x00" * (320 * 240))
     os.lseek(fd, 0, 0)
     v = [0] * 20
-    v[0:6] = [1, 0, 0x34325258, 64, 64, 1]
-    v[8] = 64 * 4
-    v[16:20] = [0, 0, 64, 64]
+    v[0:6] = [1, 0, 0x34325258, 320, 240, 1]
+    v[8] = 320 * 4
+    v[16:20] = [0, 0, 320, 240]
     send(8, struct.pack("<20i", *v), [fd])
     if not wait_for(114):
         fail("no DMABUF_RELEASE")
@@ -125,6 +125,20 @@ try:
         if not wait_for(114):
             fail("no DMABUF_RELEASE from a %s frame's fallback" % what)
     os.close(fd)
+
+    # A frame of another size than the window (drawn before the app took a resize) is
+    # shown unscaled and clipped by the window, not stretched, and its buffer goes back.
+    stale = os.memfd_create("smoke-stale")
+    os.ftruncate(stale, 64 * 64 * 4)
+    os.lseek(stale, 0, 0)
+    v2 = [0] * 20
+    v2[0:6] = [1, 1, 0x34325258, 64, 64, 1]
+    v2[8] = 64 * 4
+    v2[16:20] = [0, 0, 64, 64]
+    send(8, struct.pack("<20i", *v2), [stale])
+    if not wait_for(114):
+        fail("no DMABUF_RELEASE for a stale-size frame")
+    os.close(stale)
 
     send(7, struct.pack("<i", 1))
     if not wait_for(113):

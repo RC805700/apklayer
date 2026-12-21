@@ -33,10 +33,10 @@ static xcb_gcontext_t get_gc(void)
     return gc;
 }
 
-static xcb_pixmap_t blank_pixmap(struct window *w)
+static xcb_pixmap_t blank_pixmap(struct window *w, int width, int height)
 {
     xcb_pixmap_t p = xcb_generate_id(xc);
-    xcb_create_pixmap(xc, 24, p, w->xwin, w->client_w > 0 ? w->client_w : w->w, w->client_h > 0 ? w->client_h : w->h);
+    xcb_create_pixmap(xc, 24, p, w->xwin, width, height);
     return p;
 }
 
@@ -69,12 +69,68 @@ void present_complete(uint32_t serial, uint64_t ust)
         }
 }
 
-/* Shows pixmap for the window. temporary: this call owns the pixmap (a shm copy), freed
- * on completion. release_msg: MSG_DMABUF_RELEASE / MSG_RELEASE to the app (0: none). */
-static void present_pixmap(struct window *w, xcb_pixmap_t pixmap, int buf, int temporary, int release_msg, const int32_t *damage)
+/* The window goes away (the app closed it or exited): the presents still in flight will
+ * never complete on it, so release now what they hold - the app's buffers (its render
+ * thread waits for them: a closed window must not leave the process stuck) or the filter's
+ * slots. A completion that comes later finds no entry for that serial. */
+void present_forget_window(struct window *w)
+{
+    for (unsigned i = 0; i < sizeof pending / sizeof *pending; i++)
+        if (pending[i].serial && pending[i].w == w) {
+            struct pending p = pending[i];
+            memset(&pending[i], 0, sizeof *pending);
+            if (p.pixmap) xcb_free_pixmap(xc, p.pixmap);
+            if (p.slot >= 0) sharpen_win_slot_released(p.w, p.slot);
+            else if (p.release_msg) send_msg(p.w->client, p.release_msg, (int32_t[]){ p.w->id, p.buf }, 2);
+        }
+}
+
+/* The window's content size in pixels: what the WM gave it (CONFIGURE) or the creation size. */
+static void window_pixels(const struct window *w, int *cw, int *ch)
+{
+    *cw = w->client_w > 0 ? w->client_w : w->w;
+    *ch = w->client_h > 0 ? w->client_h : w->h;
+}
+
+/* A pixmap of the window's size with pixmap (bw x bh) copied unscaled onto black, clipped by
+ * the window: as a Wayland surface larger or smaller than its window is. Present would
+ * stretch a buffer of another size than the window (a frame drawn before the app took a
+ * resize). free_src: the caller hands pixmap over (it is ours to free). */
+static xcb_pixmap_t fit_pixmap(struct window *w, xcb_pixmap_t pixmap, int bw, int bh, int free_src)
+{
+    int cw, ch;
+    window_pixels(w, &cw, &ch);
+    xcb_pixmap_t fitted = xcb_generate_id(xc);
+    xcb_create_pixmap(xc, 24, fitted, w->xwin, cw, ch);
+    uint32_t black = screen->black_pixel;
+    xcb_change_gc(xc, get_gc(), XCB_GC_FOREGROUND, &black);
+    xcb_rectangle_t all = { 0, 0, (uint16_t)cw, (uint16_t)ch };
+    xcb_poly_fill_rectangle(xc, fitted, get_gc(), 1, &all);
+    if (bw > 0 && bh > 0)
+        xcb_copy_area(xc, pixmap, fitted, get_gc(), 0, 0, 0, 0,
+                      (uint16_t)(bw < cw ? bw : cw), (uint16_t)(bh < ch ? bh : ch));
+    if (free_src) xcb_free_pixmap(xc, pixmap);
+    return fitted;
+}
+
+/* Shows pixmap (bw x bh) for the window. temporary: this call owns the pixmap (a shm copy), freed
+ * on completion. release_msg: MSG_DMABUF_RELEASE / MSG_RELEASE to the app (0: none).
+ * Present scales the pixmap to the window, so a buffer of another size than the window (drawn
+ * before the app took a resize) would show stretched: it is copied unscaled onto black instead,
+ * clipped by the window, as a Wayland surface larger or smaller than its window is. */
+static void present_pixmap(struct window *w, xcb_pixmap_t pixmap, int bw, int bh, int buf, int temporary, int release_msg, const int32_t *damage)
 {
     (void)damage;
-    if (!pixmap || !w->mapped) { if (pixmap && temporary) xcb_free_pixmap(xc, pixmap); return; }
+    int cw, ch;
+    window_pixels(w, &cw, &ch);
+    if (!pixmap) {
+        if (release_msg) send_msg(w->client, release_msg, (int32_t[]){ w->id, buf }, 2);
+        return;
+    }
+    if (bw <= 0 || bh <= 0 || bw != cw || bh != ch) {
+        pixmap = fit_pixmap(w, pixmap, bw, bh, temporary);
+        temporary = 1;
+    }
     uint32_t serial = serial_next++;
     if (have_present) {
         xcb_present_pixmap(xc, w->xwin, pixmap, serial,
@@ -82,7 +138,7 @@ static void present_pixmap(struct window *w, xcb_pixmap_t pixmap, int buf, int t
                            0, 0, 0, 0, 0, NULL);
         record(serial, w, buf, -1, release_msg, temporary ? pixmap : 0);
     } else {
-        xcb_copy_area(xc, pixmap, w->xwin, get_gc(), 0, 0, 0, 0, w->w, w->h);
+        xcb_copy_area(xc, pixmap, w->xwin, get_gc(), 0, 0, 0, 0, (uint16_t)cw, (uint16_t)ch);
         xcb_flush(xc);
         if (temporary) xcb_free_pixmap(xc, pixmap);
         if (release_msg) send_msg(w->client, release_msg, (int32_t[]){ w->id, buf }, 2);
@@ -91,9 +147,19 @@ static void present_pixmap(struct window *w, xcb_pixmap_t pixmap, int buf, int t
 
 /* The render filter's output slot: the pixmap holds the slot's dmabuf and the slot goes
  * back to the pass on completion (sharpen_win_x11.c). */
-void window_present_slot(struct window *w, xcb_pixmap_t pixmap, int slot)
+void window_present_slot(struct window *w, xcb_pixmap_t pixmap, int bw, int bh, int slot)
 {
-    if (!pixmap || !w->mapped) { if (pixmap) xcb_free_pixmap(xc, pixmap); sharpen_win_slot_released(w, slot); return; }
+    int cw, ch;
+    window_pixels(w, &cw, &ch);
+    if (!pixmap) { sharpen_win_slot_released(w, slot); return; }
+    if (bw != cw || bh != ch) {
+        /* shown clipped instead of dropped (a dropped frame starves the picture during a
+         * resize): the slot's pixels are copied, so the slot goes back right away */
+        pixmap = fit_pixmap(w, pixmap, bw, bh, 1);
+        sharpen_win_slot_released(w, slot);
+        slot = -1;
+    }
+    if (!w->mapped) { xcb_map_window(xc, w->xwin); w->mapped = 1; }
     uint32_t serial = serial_next++;
     xcb_present_pixmap(xc, w->xwin, pixmap, serial,
                        0, 0, 0, 0, XCB_NONE, XCB_NONE, XCB_NONE,
@@ -116,7 +182,7 @@ static xcb_pixmap_t import_dri3(struct window *w, const int32_t *m, const int *f
         24, 32, mod, dupfds);
     xcb_generic_error_t *e = xcb_request_check(xc, ck);
     for (int i = 0; i < nfds && i < 4; i++) close(dupfds[i]);
-    if (e) { free(e); return 0; }
+    if (e) { if (debug_input) fprintf(stderr, "[x11-shell] DRI3 refused %dx%d fourcc %x mod %llx: error %d\n", m[3], m[4], m[2], (unsigned long long)mod, e->error_code); free(e); return 0; }
     return p;
 }
 
@@ -124,16 +190,20 @@ static xcb_pixmap_t import_dri3(struct window *w, const int32_t *m, const int *f
  * servers without a usable DRI3 import (a modifier/non-GPU buffer). */
 static xcb_pixmap_t copy_dmabuf(struct window *w, const int32_t *m, const int *fds, int nfds)
 {
-    if (nfds < 1 || (m[2] != DRM_FORMAT_XRGB8888 && m[2] != DRM_FORMAT_ARGB8888)) { if (getenv("APKLAYER_DEBUG_INPUT")) fprintf(stderr, "[x11-shell] copy: format %x nfds %d\n", m[2], nfds); return 0; }
+    uint32_t fourcc = (uint32_t)m[2];
+    int swap = fourcc == DRM_FORMAT_ABGR8888 || fourcc == DRM_FORMAT_XBGR8888;   /* R,B in memory order: X wants B,G,R */
+    if (nfds < 1 || (fourcc != DRM_FORMAT_XRGB8888 && fourcc != DRM_FORMAT_ARGB8888 && !swap)) { if (debug_input) fprintf(stderr, "[x11-shell] copy: format %x nfds %d\n", m[2], nfds); return 0; }
     uint32_t stride = m[8], h = m[4], wpx = m[3];
     if (!stride || !h || !wpx || stride > 65536) return 0;
     size_t bytes = (size_t)stride * h;
     void *src = mmap(NULL, bytes, PROT_READ, MAP_SHARED, fds[0], 0);
-    if (src == MAP_FAILED) { if (getenv("APKLAYER_DEBUG_INPUT")) fprintf(stderr, "[x11-shell] copy: mmap %zu bytes of fd %d: %s\n", bytes, fds[0], strerror(errno)); return 0; }
+    if (src == MAP_FAILED) { if (debug_input) fprintf(stderr, "[x11-shell] copy: mmap %zu bytes of fd %d: %s\n", bytes, fds[0], strerror(errno)); return 0; }
     uint8_t *dst = malloc(bytes);
     if (!dst) { munmap(src, bytes); return 0; }
     memcpy(dst, src, bytes);
     munmap(src, bytes);
+    if (swap)   /* the same pixels as 24-bit X B,G,R: swap the R and B bytes, drop alpha */
+        for (size_t i = 0; i + 3 < bytes; i += 4) { uint8_t r = dst[i]; dst[i] = dst[i + 2]; dst[i + 2] = r; dst[i + 3] = 0; }
     xcb_pixmap_t p = xcb_generate_id(xc);
     xcb_create_pixmap(xc, 24, p, w->xwin, wpx, h);
     xcb_image_t *img = xcb_image_create(wpx, h, XCB_IMAGE_FORMAT_Z_PIXMAP, 32, 24, 32, 32,
@@ -152,7 +222,7 @@ void window_dmabuf_attach(struct window *w, int buf, const int32_t *damage)
     if (buf < 0 || buf >= DBUF_MAX || !w->dbufs[buf].valid) return;  /* a stale index: attaching nothing would blank the window */
     w->framed = 1;
     w->plain_buf = buf;
-    present_pixmap(w, w->dbufs[buf].pixmap, buf, 0, MSG_DMABUF_RELEASE, damage);
+    present_pixmap(w, w->dbufs[buf].pixmap, w->dbufs[buf].bw, w->dbufs[buf].bh, buf, 0, MSG_DMABUF_RELEASE, damage);
 }
 
 /* The app's buffer through the render filter when it can draw it, then frame generation
@@ -177,6 +247,7 @@ void window_dmabuf_frame(struct window *w, const int32_t *m, const int *fds, int
         if (w->dbufs[buf].pixmap) { sharpen_win_forget(w, buf); xcb_free_pixmap(xc, w->dbufs[buf].pixmap); }
         w->dbufs[buf].pixmap = p;
         w->dbufs[buf].valid = p != 0;
+        w->dbufs[buf].bw = m[3]; w->dbufs[buf].bh = m[4];
         if (p && (m[3] != w->w || m[4] != w->h)) { w->w = m[3]; w->h = m[4]; }
     }
     if (w->dbufs[buf].valid) {
@@ -227,6 +298,7 @@ void window_gralloc_frame(struct window *w, const int32_t *m, uint32_t len, cons
         if (w->dbufs[buf].pixmap) { sharpen_win_forget(w, buf); xcb_free_pixmap(xc, w->dbufs[buf].pixmap); }
         w->dbufs[buf].pixmap = p;
         w->dbufs[buf].valid = p != 0;
+        w->dbufs[buf].bw = m[2]; w->dbufs[buf].bh = m[3];
         if (p && (m[2] != w->w || m[3] != w->h)) { w->w = m[2]; w->h = m[3]; }
     }
     if (w->dbufs[buf].valid) {
@@ -239,18 +311,19 @@ void window_gralloc_frame(struct window *w, const int32_t *m, uint32_t len, cons
 }
 
 /* shm frames (WINDOW_CREATE carries a file of two ARGB buffers): a wl_buffer's release
- * is MSG_RELEASE to the app. */
+ * is MSG_RELEASE to the app. The file's buffers keep their creation size, also after a
+ * resize of the window (the app then draws through dmabufs). */
 void window_frame(struct window *w, int buf, const int32_t *damage)
 {
-    if (!w->map || !w->mapped) return;
-    size_t bytes = (size_t)w->w * w->h * 4;
-    if ((size_t)buf * bytes + bytes > w->map_len) return;
-    xcb_pixmap_t p = blank_pixmap(w);
-    xcb_image_t *img = xcb_image_create(w->w, w->h, XCB_IMAGE_FORMAT_Z_PIXMAP, 32, 24, 32, 32,
+    if (!w->map) return;
+    size_t bytes = (size_t)w->map_w * w->map_h * 4;
+    if (!bytes || (size_t)buf * bytes + bytes > w->map_len) return;
+    xcb_pixmap_t p = blank_pixmap(w, w->map_w, w->map_h);
+    xcb_image_t *img = xcb_image_create(w->map_w, w->map_h, XCB_IMAGE_FORMAT_Z_PIXMAP, 32, 24, 32, 32,
         XCB_IMAGE_ORDER_LSB_FIRST, XCB_IMAGE_ORDER_LSB_FIRST, NULL, 0, (uint8_t *)w->map + (size_t)buf * bytes);
     if (img) {
         xcb_image_put(xc, p, get_gc(), img, 0, 0, 0);
         xcb_image_destroy(img);
     }
-    present_pixmap(w, p, buf, 1, MSG_RELEASE, damage);
+    present_pixmap(w, p, w->map_w, w->map_h, buf, 1, MSG_RELEASE, damage);
 }

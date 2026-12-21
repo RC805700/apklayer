@@ -95,6 +95,7 @@ struct dbuf {
     xcb_pixmap_t pixmap;        /* DRI3 import or a copy fallback, 0 when absent */
     int used;                   /* a frame with this index was presented */
     int valid;                  /* the slot holds a usable pixmap */
+    int bw, bh;                 /* the buffer's pixel size (the window may differ until the app resizes) */
 };
 
 struct fgwin;    /* frame generation's state (bridge/shell/framegen.c) */
@@ -143,6 +144,7 @@ struct window {
     /* shm frames from WINDOW_CREATE */
     char *map;
     size_t map_len;
+    int map_w, map_h;          /* the shm buffers' size, fixed at creation (the file does not grow on a resize) */
     int shm_fd;
     xcb_shm_seg_t shm_seg;
     struct xcb_image_t *img[2];
@@ -175,7 +177,7 @@ extern int debug_input;
 extern void *text_mgr;              /* no text-input-v3 on X11: always NULL in this backend */
 extern int have_dri3, have_present, have_shm, have_randr;
 extern uint8_t dri3_base, present_base, present_opcode;
-extern xcb_atom_t atom_wm_delete, atom_wm_name, atom_net_wm_name, atom_utf8,
+extern xcb_atom_t atom_wm_protocols, atom_wm_delete, atom_wm_name, atom_net_wm_name, atom_utf8,
                  atom_net_wm_state, atom_net_wm_state_fullscreen, atom_net_wm_state_max_v,
                  atom_net_wm_state_max_h, atom_net_active, atom_net_frame_extents,
                  atom_wm_class, atom_net_wm_window_type, atom_net_wm_pid, atom_net_moveresize,
@@ -243,7 +245,8 @@ void window_to_app(const struct window *w, int *x, int *y);
 void window_close(struct window *w);
 void window_focus(struct window *w, int focused);
 void window_present(struct window *w, xcb_pixmap_t pixmap, int buf, int temporary, const int32_t *damage);
-void window_present_slot(struct window *w, xcb_pixmap_t pixmap, int slot);
+void present_forget_window(struct window *w);
+void window_present_slot(struct window *w, xcb_pixmap_t pixmap, int bw, int bh, int slot);
 void present_complete(uint32_t serial, uint64_t ust);
 void window_dmabuf_show(struct window *w, int buf, const int32_t *damage);
 void window_dmabuf_attach(struct window *w, int buf, const int32_t *damage);

@@ -223,8 +223,7 @@ static int attach_slot(struct window *w, struct swin *sw, int slot, int fresh, i
     }
     w->framed = 1;
     w->plain_buf = -1;  /* what is on screen is the filter's picture */
-    window_present_slot(w, p, slot);
-    (void)ow; (void)oh;
+    window_present_slot(w, p, ow, oh, slot);
     return 0;
 }
 

@@ -98,7 +98,6 @@ void window_send_configure(struct window *w)
     int32_t v[10] = { w->id, cw, ch, scale, x11_display_density(), w->nav_h, w->mobile, output_w * 100 / scale, output_h * 100 / scale, w->ime_px };
     w->shown_lw = cw;
     w->cfg_w = cw; w->cfg_h = ch;
-    w->w = pw; w->h = ph;
     send_msg(W_TARGET(w), MSG_CONFIGURE, v, 10);
     send_msg(W_TARGET(w), MSG_DISPLAY, (int32_t[]){ output_refresh_mhz }, 1);
     w->configured = 1;
@@ -114,6 +113,7 @@ void window_focus(struct window *w, int focused)
 
 void window_close(struct window *w)
 {
+    if (debug_input) fprintf(stderr, "[x11-shell] close window %d (client fd %d)\n", w->id, w->client ? w->client->fd : -1);
     send_msg(W_TARGET(w), MSG_CLOSE, (int32_t[]){ W_ID(w) }, 1);
     window_destroy(w);
 }
@@ -224,6 +224,7 @@ void window_destroy(struct window *w)
     struct client *c = w->client;
     xcb_window_t xwin = w->xwin;
     xi2_forget_window(w);
+    present_forget_window(w);   /* releases the buffers and filter slots of its presents still in flight */
     if (xwin) {
         xcb_destroy_window(xc, xwin);
         if (pointer_focus == w) pointer_focus = NULL;
@@ -262,14 +263,15 @@ void window_create(struct client *c, int id, int width, int height, const char *
     w->navbar_pref = c->navbar_pref;
     w->dark = c->dark;
 
-    uint32_t mask = XCB_CW_EVENT_MASK;
-    uint32_t events = XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_FOCUS_CHANGE |
+    uint32_t mask = XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK;
+    uint32_t values[2] = { screen->black_pixel, XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_FOCUS_CHANGE |
         XCB_EVENT_MASK_EXPOSURE | XCB_EVENT_MASK_KEY_PRESS | XCB_EVENT_MASK_KEY_RELEASE |
         XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION |
-        XCB_EVENT_MASK_ENTER_WINDOW | XCB_EVENT_MASK_LEAVE_WINDOW | XCB_EVENT_MASK_PROPERTY_CHANGE;
+        XCB_EVENT_MASK_ENTER_WINDOW | XCB_EVENT_MASK_LEAVE_WINDOW | XCB_EVENT_MASK_PROPERTY_CHANGE };
     w->xwin = xcb_generate_id(xc);
     xcb_create_window(xc, 24, w->xwin, root_window, 0, 0, w->w, w->h, 0,
-                      XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, mask, &events);
+                      XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, mask, values);
+    w->map_w = w->w; w->map_h = w->h;
 
     xcb_change_property(xc, XCB_PROP_MODE_REPLACE, w->xwin, XCB_ATOM_WM_NAME, XCB_ATOM_STRING, 8,
                         strlen(w->title), w->title);
@@ -279,7 +281,7 @@ void window_create(struct client *c, int id, int width, int height, const char *
     xcb_change_property(xc, XCB_PROP_MODE_REPLACE, w->xwin, XCB_ATOM_WM_CLASS, XCB_ATOM_STRING, 8, sizeof cls - 1, cls);
     uint32_t pid = (uint32_t)c->pid;
     xcb_change_property(xc, XCB_PROP_MODE_REPLACE, w->xwin, atom_net_wm_pid, XCB_ATOM_CARDINAL, 32, 1, &pid);
-    xcb_change_property(xc, XCB_PROP_MODE_REPLACE, w->xwin, atom_wm_delete, XCB_ATOM_ATOM, 32, 1, &atom_wm_delete);
+    xcb_change_property(xc, XCB_PROP_MODE_REPLACE, w->xwin, atom_wm_protocols, XCB_ATOM_ATOM, 32, 1, &atom_wm_delete);
 
     xcb_size_hints_t hints = { 0 };
     xcb_icccm_set_wm_size_hints(xc, w->xwin, XCB_ATOM_WM_NORMAL_HINTS, &hints);

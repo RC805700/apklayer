@@ -180,6 +180,7 @@ static void client_message(struct client *c, uint32_t type, const uint8_t *p, ui
             { const char *fge = getenv("APKLAYER_FRAMEGEN"); if (fge && *fge) { int n = !strcmp(fge, "max") ? 7 : atoi(fge); if ((n >= 1 && n <= 4) || n == 7) w->framegen = n; } }  /* apklayer patch: shell-side override, lets a build run framegen against a HAL that does not pack bits 14-16 (local test) */
             if (w->framegen != w->fg_said) { w->fg_said = w->framegen; display_refresh_changed(); vsync_source_changed(); }  /* framegen on: the app's vsync uncapped (vsync.c) */
             window_dmabuf_frame(w, v, c->fds, nplanes); }
+        else if (len >= 80) send_msg(c, MSG_DMABUF_RELEASE, (int32_t[]){ v[0], v[1] }, 2);  /* its window is gone: the buffer goes back anyway, or the app waits for it forever (a closed window must not hang the process) */
         for (int i = 0; i < nplanes; i++) close(c->fds[i]); /* the shell kept its own dup, if it needed one */
         memmove(c->fds, c->fds + nplanes, (size_t)(c->nfds - nplanes) * sizeof(int));
         c->nfds -= nplanes;
@@ -190,6 +191,7 @@ static void client_message(struct client *c, uint32_t type, const uint8_t *p, ui
         int nfds = len >= 52 ? v[7] : 0;
         if (nfds < 0 || nfds > c->nfds) nfds = 0;
         if (w) window_gralloc_frame(w, v, len, c->fds, nfds);
+        else if (len >= 52) send_msg(c, MSG_DMABUF_RELEASE, (int32_t[]){ v[0], v[1] }, 2);  /* its window is gone: as above */
         for (int i = 0; i < nfds; i++) close(c->fds[i]);  /* android_wlegl_handle_add_fd sent its own copies */
         memmove(c->fds, c->fds + nfds, (size_t)(c->nfds - nfds) * sizeof(int));
         c->nfds -= nfds;
@@ -257,6 +259,7 @@ static void client_message(struct client *c, uint32_t type, const uint8_t *p, ui
     case MSG_FRAME: {
         struct window *w = len >= 24 ? window_find(c, v[0]) : NULL;
         if (w) window_frame(w, v[1], v + 2);
+        else if (len >= 24) send_msg(c, MSG_RELEASE, (int32_t[]){ v[0], v[1] }, 2);  /* its window is gone: as above */
         break;
     }
     case MSG_WINDOW_DESTROY: {

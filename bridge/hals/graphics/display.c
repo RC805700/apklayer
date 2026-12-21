@@ -3,6 +3,7 @@
 #include "apklayer/display.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -116,12 +117,19 @@ static void reply(struct apklayer_display *d, uint32_t type, uint32_t len, const
     } else if (type == MSG_DMABUF_RELEASE && len >= 8) {
         if (d->cb.released) d->cb.released(d->cb.user, body[1]);
     } else if (type == MSG_CLOSE && len >= 4 && body[0] == WINDOW_ID) {
-        /* apklayer patch: the user closed the window before the app took it over (the shell sends CLOSE to the app once it has): the launch
-         * ends, as `apklayer stop` would. The launcher names itself (APKLAYER_CLOSE_ENDS, cli/run.cpp); it forwards the signal to the JVM.
-         * Before, a JVM stuck at its splash ran on without a window and the next launch was handed to it (Play Store, 2026-11-21). */
+        /* apklayer patch: the user closed the window: the launch ends, as `apklayer stop` would. The launcher names itself
+         * (APKLAYER_CLOSE_ENDS, cli/run.cpp); it forwards the signal to the JVM. Before, a JVM stuck at its splash ran on
+         * without a window and the next launch was handed to it (Play Store, 2026-11-21). The launcher is not always our
+         * parent - the instance hub starts the window JVM - so the pid is trusted while it is alive and is apklayer's. */
         const char *ends = getenv("APKLAYER_CLOSE_ENDS");
         pid_t launcher = ends ? (pid_t)atoi(ends) : 0;
-        if (launcher > 1 && launcher == getppid()) { fprintf(stderr, "apklayer.display: window closed before the app took it: ending launch %d\n", (int)launcher); kill(launcher, SIGTERM); }
+        char path[64], cmd[256] = "";
+        if (launcher > 1) snprintf(path, sizeof path, "/proc/%d/cmdline", (int)launcher);
+        int lfd = launcher > 1 ? open(path, O_RDONLY | O_CLOEXEC) : -1;
+        ssize_t n = lfd >= 0 ? read(lfd, cmd, sizeof cmd - 1) : -1;
+        if (lfd >= 0) close(lfd);
+        if (n > 0) cmd[n] = 0;
+        if (launcher > 1 && strstr(cmd, "apklayer")) { fprintf(stderr, "apklayer.display: window closed: ending launch %d\n", (int)launcher); kill(launcher, SIGTERM); }
     }
     if (mfd >= 0) close(mfd);
 }

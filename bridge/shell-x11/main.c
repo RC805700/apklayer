@@ -21,21 +21,21 @@ void *text_mgr;   /* no zwp_text_input_v3 on X11 */
 int have_dri3, have_present, have_shm, have_randr;
 uint8_t dri3_base, present_base, present_opcode;
 
-xcb_atom_t atom_wm_delete, atom_wm_name, atom_net_wm_name, atom_utf8,
+xcb_atom_t atom_wm_protocols, atom_wm_delete, atom_wm_name, atom_net_wm_name, atom_utf8,
            atom_net_wm_state, atom_net_wm_state_fullscreen, atom_net_wm_state_max_v,
            atom_net_wm_state_max_h, atom_net_active, atom_net_frame_extents,
            atom_wm_class, atom_net_wm_window_type, atom_net_wm_pid, atom_net_moveresize,
            atom_clipboard, atom_primary, atom_targets, atom_string, atom_uri_list;
 
 static const char *atom_names[] = {
-    "WM_DELETE_WINDOW", "WM_NAME", "_NET_WM_NAME", "UTF8_STRING",
+    "WM_PROTOCOLS", "WM_DELETE_WINDOW", "WM_NAME", "_NET_WM_NAME", "UTF8_STRING",
     "_NET_WM_STATE", "_NET_WM_STATE_FULLSCREEN", "_NET_WM_STATE_MAXIMIZED_VERT",
     "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_ACTIVE_WINDOW", "_NET_FRAME_EXTENTS",
     "WM_CLASS", "_NET_WM_WINDOW_TYPE", "_NET_WM_PID", "_NET_WM_MOVERESIZE",
     "CLIPBOARD", "PRIMARY", "TARGETS", "STRING", "text/uri-list"
 };
 static xcb_atom_t *atom_vars[] = {
-    &atom_wm_delete, &atom_wm_name, &atom_net_wm_name, &atom_utf8,
+    &atom_wm_protocols, &atom_wm_delete, &atom_wm_name, &atom_net_wm_name, &atom_utf8,
     &atom_net_wm_state, &atom_net_wm_state_fullscreen, &atom_net_wm_state_max_v,
     &atom_net_wm_state_max_h, &atom_net_active, &atom_net_frame_extents,
     &atom_wm_class, &atom_net_wm_window_type, &atom_net_wm_pid, &atom_net_moveresize,
@@ -155,7 +155,19 @@ static void window_event(xcb_generic_event_t *ev)
     } else if (type == XCB_CLIENT_MESSAGE) {
         xcb_client_message_event_t *e = (void *)ev;
         struct window *w = window_for_window(e->window);
-        if (w && e->type == atom_wm_delete && !w->proxy) window_close(w);
+        if (debug_input) fprintf(stderr, "[x11-shell] client message on %u: type %u data0 %u (wm_protocols %u wm_delete %u), window %s\n",
+                                 e->window, e->type, e->data.data32[0], atom_wm_protocols, atom_wm_delete, w ? "found" : "unknown");
+        /* a close request is WM_PROTOCOLS with WM_DELETE_WINDOW as its first word (the
+         * message's type is not WM_DELETE_WINDOW itself). A window with an app attached is
+         * closed as well: the app (the proxy) is what MSG_CLOSE goes to - the same close
+         * the Wayland shell's xdg_toplevel handler does (bridge/shell/geometry.c). */
+        if (w && e->type == atom_wm_protocols && (xcb_atom_t)e->data.data32[0] == atom_wm_delete) window_close(w);
+    } else if (type == XCB_DESTROY_NOTIFY) {
+        /* the window was destroyed from outside (the app died, a tool killed it): the app
+         * still believes it has one, so tell it to end rather than leave it windowless */
+        xcb_destroy_notify_event_t *e = (void *)ev;
+        struct window *w = window_for_window(e->window);
+        if (w) { w->xwin = 0; window_close(w); }
     } else if (type == XCB_FOCUS_IN || type == XCB_FOCUS_OUT) {
         xcb_focus_in_event_t *e = (void *)ev;
         struct window *w = window_for_window(e->event);
@@ -264,7 +276,10 @@ int main(int argc, char **argv)
         if (pfd[0].revents & POLLIN) {
             xcb_generic_event_t *ev;
             while ((ev = xcb_poll_for_event(xc))) {
-                uint8_t t = ev->response_type;
+                /* the send_event bit (0x80) is set on events another client sent us - notably
+                 * the WM's WM_DELETE_WINDOW ClientMessage - and must not leak into dispatch:
+                 * 33|0x80 = 161 fell into the XInput2 event range and was swallowed there */
+                uint8_t t = ev->response_type & 0x7f;
                 if (t == 0) {
                     xcb_generic_error_t *er = (void *)ev;
                     fprintf(stderr, "[x11-shell] X error %u (opcode %u/%u, resource %u)\n",
