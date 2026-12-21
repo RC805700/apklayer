@@ -1,3 +1,7 @@
+## 2026-12-21: manager: the Waydroid import in the GUI
+- The Apps page has "From Waydroid…" (shown when the import tool is installed): a dialog lists Waydroid's apps (package, and whether it has data), each with an Import that brings the APK and its data into the selected instance, shows the import's log while it runs and refreshes the app list when it ends. `tools/import-waydroid.sh` is installed with apklayer (`share/apklayer/tools`) and gained `--list` (rows: package, `has data` or `apk only`).
+- The manager's screenshot mode runs scripted clicks one at a time and waits up to 5 s for each target, so a click can follow a dialog's asynchronously loaded list; the Waydroid dialog's list is a ScrollView with a minimum height (the dialog sizes to its minimum, and the list's default minimum was one row).
+
 ## 2026-12-21: X11 shell: a shm window is repainted when the server drops its content
 - The installer's permission prompt is a shm window drawn once (`WINDOW_CREATE` with a path + `FRAME`). When the WM managed the window after that frame (reparent, tile resize), X discarded the shown content and the window stayed black - the app never draws again. The shell still has the buffer mapped, so it now remembers the last shown frame (`last_buf`) and shows it again on `Expose` (the last of a series) - without a second `MSG_RELEASE` to the app. Checked on the real display with a one-frame shm window under i3: black before, the drawn pixels after; `Xvfb` has no Present, so its copy fallback never showed the loss.
 

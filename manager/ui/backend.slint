@@ -9,6 +9,8 @@ export struct InstanceEntry { id: string, running: bool, binder: bool, root: str
 export struct PropEntry { key: string, value: string, source: string, live: string }
 // an installed autofill service or credential provider (`apklayer services`)
 export struct ServiceEntry { package: string, label: string }
+// an app installed in Waydroid (tools/import-waydroid.sh --list): has-data: its data and settings are imported too
+export struct WaydroidEntry { package: string, has-data: bool }
 // a setting of `apklayer config list` (cli/config.cpp): kind choice|text; own: set in this scope (global, or the app's)
 export struct ConfigEntry { key: string, title: string, help: string, kind: string, value: string, default-value: string, choices: [string], own: bool }
 export struct InfoEntry { key: string, value: string }
@@ -107,6 +109,13 @@ export global Backend {
     callback preview-path(string);         // `apklayer inspect`: fills the preview of the install dialog
     callback install-chooser();            // the desktop's file chooser (portal), then install
     callback install-path(string);
+    // the Waydroid import (tools/import-waydroid.sh, installed with apklayer): its apps, and the import of the chosen ones
+    in property <bool> waydroid-available;
+    in property <[WaydroidEntry]> waydroid-apps;
+    in property <bool> waydroid-running;   // an import runs: the dialog shows its output and takes no other
+    in property <string> waydroid-output;  // the import's log lines
+    callback waydroid-refresh();          // list Waydroid's apps
+    callback waydroid-import(string);     // package: import it with its data
     callback open-app(string);
     callback stop-app(string);
     callback clear-data(string);

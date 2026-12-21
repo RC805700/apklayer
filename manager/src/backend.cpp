@@ -94,6 +94,23 @@ int Cli::runLines(const std::vector<std::string>& args, const std::function<void
     return done.get_future().get();
 }
 
+int runProgramLines(const std::vector<std::string>& argv, const std::function<void(const std::string&)>& onLine) {
+    std::promise<int> done;
+    streamLines(argv, false, onLine, [&done](int status) { done.set_value(status); });
+    return done.get_future().get();
+}
+
+std::string waydroidImportScript(const std::string& cliExe) {
+    if (const char* tool = getenv("APKLAYER_WAYDROID_IMPORT"); tool && *tool) return tool;
+    std::string dir = cliExe;
+    for (size_t slash; (slash = dir.rfind('/')) != std::string::npos && slash > 0;) {
+        dir.resize(slash);
+        std::string script = dir + "/share/apklayer/tools/import-waydroid.sh";
+        if (access(script.c_str(), X_OK) == 0) return script;
+    }
+    return "";
+}
+
 std::string permTitle(const std::string& name) {
     std::string title = name.substr(name.rfind('.') + 1);
     for (size_t i = 0; i < title.size(); i++)

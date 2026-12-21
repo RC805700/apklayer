@@ -42,6 +42,10 @@ struct Preview { std::string label, detail, permissions; };
 Preview parsePreview(const std::string& out);
 // a Content Hub import (~/.cache/<app>/HubIncoming/<n>/<file>, file-chooser.py): its folder removed once the file was used; others untouched
 void dropImported(const std::string& path);
+// tools/import-waydroid.sh of this installation ($APKLAYER_WAYDROID_IMPORT, else share/apklayer/tools beside the CLI's prefix): "" when not installed
+std::string waydroidImportScript(const std::string& cliExe);
+// any program with its output line by line as it comes (the Waydroid import's log); returns the exit status
+int runProgramLines(const std::vector<std::string>& argv, const std::function<void(const std::string&)>& onLine);
 // `providers set <domain> <backend> key=value...` (options with an empty value left out: the backend's default), `providers unset <domain>` for backend ""
 std::vector<std::string> providerArgs(const std::string& domain, const std::string& backend, const std::vector<std::pair<std::string, std::string>>& options);
 

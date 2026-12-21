@@ -1,7 +1,7 @@
 // apklayer-manager: Material 3, one window for phones and desktops. Compact (< 600 dp): navigation bar and an extended FAB; medium and
 // expanded: navigation rail with its FAB; expanded (>= 840 dp) also shows the apps' list and detail side by side.
 import { MaterialWindow, MaterialPalette, MaterialTypography, MaterialStyleMetrics, MaterialText, NavigationBar, NavigationRail, NavigationItem,
-         SmallAppBar, FloatingActionButton, FABStyle, TextField, LinearProgressIndicator, TextButton } from "@material";
+         SmallAppBar, FloatingActionButton, FABStyle, TextField, LinearProgressIndicator, TextButton, TonalButton, ScrollView } from "@material";
 import { Palette } from "std-widgets.slint";
 import { Backend, AppIcons, PropEntry } from "backend.slint";
 import { AppsPage } from "apps.slint";
@@ -64,6 +64,7 @@ export component AppWindow inherits MaterialWindow {
     public function toggle-theme() { Palette.color-scheme = root.is-dark ? ColorScheme.light : ColorScheme.dark; }
     public function show-dialog(name: string) {
         if name == "install" { install-dialog.show(); }
+        if name == "waydroid" { Backend.waydroid-refresh(); waydroid-dialog.show(); }
         if name == "instance" { instance-dialog.show(); }
         if name == "prop" { root.editing = { key: "", value: "", source: "", live: "" }; root.editing-new = true; prop-dialog.show(); }
         if name == "uninstall" && Backend.has-current-app { root.ask("uninstall", Backend.current-app.package); }
@@ -124,6 +125,7 @@ export component AppWindow inherits MaterialWindow {
                     two-pane: root.expanded;
                     detail-open <=> root.app-detail-open;
                     confirm(k, t) => { root.ask(k, t); }
+                    waydroid() => { root.show-dialog("waydroid"); }
                 }
                 if root.page == 1 : InstancesPage { width: 100%; height: 100%; confirm(k, t) => { root.ask(k, t); } }
                 if root.page == 2 : PropsPage {
@@ -231,6 +233,39 @@ export component AppWindow inherits MaterialWindow {
         }
         default-action-clicked => { if apk-path.text != "" { Backend.install-path(apk-path.text); self.close(); } }
         action-clicked => { self.close(); }
+    }
+
+    waydroid-dialog := PageDialog {
+        x: 0; y: 0; width: root.width; height: root.height; full: !root.wide;
+        title: "Import from Waydroid";
+        default-action-text: "Close";
+        VerticalLayout {
+            min-width: 420px;  // wide windows: the dialog's own width, not its narrowest text
+            spacing: MaterialStyleMetrics.spacing_8;
+            MaterialText { max-width: 420px; wrap: word-wrap; text: "Apps installed in Waydroid: an app comes with its data and settings. Stop the Waydroid session first."; style: MaterialTypography.body_medium;
+                           color: MaterialPalette.on_surface_variant; }
+            if Backend.waydroid-apps.length == 0 && !Backend.waydroid-running : MaterialText { text: "No apps found in Waydroid."; style: MaterialTypography.body_medium;
+                                                                                              color: MaterialPalette.on_surface_variant; }
+            ScrollView {
+                min-height: 320px;  // the dialog sizes to its minimum: the list needs one
+                VerticalLayout {
+                    for app in Backend.waydroid-apps : HorizontalLayout {
+                        spacing: MaterialStyleMetrics.spacing_12;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            MaterialText { text: app.package; style: MaterialTypography.body_large; color: MaterialPalette.on_surface; overflow: elide; }
+                            MaterialText { text: app.has-data ? "with its data" : "APK only"; style: MaterialTypography.body_small; color: MaterialPalette.on_surface_variant; }
+                        }
+                        TonalButton { text: "Import"; accessible-label: "Import " + app.package; enabled: !Backend.waydroid-running;
+                                      clicked => { Backend.waydroid-import(app.package); } }
+                    }
+                }
+            }
+            if Backend.waydroid-output != "" : MaterialText { max-width: 420px; wrap: word-wrap; text: Backend.waydroid-output; style: MaterialTypography.body_small;
+                                                              color: MaterialPalette.on_surface_variant; }
+        }
+        default-action-clicked => { self.close(); }
     }
 
     instance-dialog := PageDialog {

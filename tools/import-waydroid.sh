@@ -2,10 +2,12 @@
 # Import apps and their data from a stopped Waydroid into an apklayer instance.
 #
 #   tools/import-waydroid.sh [--instance ID] [--all | --apk-only | --data-only]
-#                            [--with-cache] [--dry-run] [PACKAGE...]
+#                            [--with-cache] [--dry-run] [--list] [PACKAGE...]
 #
 # Without PACKAGE it lists the apps installed in Waydroid and asks which to
 # import (numbers, 'a' for all); with PACKAGE... those are imported directly.
+# --list prints them as rows (package, then "has data" or "apk only") and exits:
+# what a user interface (the manager's Waydroid dialog) shows.
 # Each app is imported whole: its APK and splits through `apklayer install` (the
 # package manager then owns the code path) and its data beside it.
 #
@@ -32,6 +34,7 @@ INST=default
 MODE=all
 CACHE=0
 DRY=0
+LIST=0
 PKGS=
 usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 while [ $# -gt 0 ]; do
@@ -42,6 +45,7 @@ while [ $# -gt 0 ]; do
         --data-only) MODE=data; shift ;;
         --with-cache) CACHE=1; shift ;;
         --dry-run) DRY=1; shift ;;
+        --list) LIST=1; shift ;;
         -h|--help) usage ;;
         -*) echo "import-waydroid: unknown option $1" >&2; usage ;;
         *) PKGS="$PKGS $1"; shift ;;
@@ -50,6 +54,7 @@ done
 die() { echo "import-waydroid: $*" >&2; exit 1; }
 say() { printf '%s\n' "$*"; }
 [ -d "$WD" ] || die "no Waydroid data at $WD (set WAYDROID_DATA)"
+if [ "$LIST" = 0 ]; then
 if command -v waydroid >/dev/null 2>&1 && waydroid status 2>/dev/null | grep -q 'Session:.*RUNNING'; then
     die "the Waydroid session is running: stop it first (waydroid session stop)"
 fi
@@ -58,6 +63,7 @@ ROOT=$("$APKLAYER" instances 2>/dev/null | awk -F '\t' -v id="$INST" '$1 == id {
 [ -d "$ROOT" ] || die "instance '$INST' root $ROOT does not exist"
 [ "$(id -u)" -ne 0 ] || die "run as your user, not root (the data copy uses sudo itself)"
 if [ "$DRY" = 0 ]; then sudo -n true 2>/dev/null || die "sudo is needed for the data copy (passwordless sudo)"; fi
+fi
 
 # the package of an installed app directory (com.example.app-<hash>==: a package name never has '-')
 all_pkgs() {
@@ -69,6 +75,12 @@ has_data() {
     for d in "$WD"/user/*/"$1" "$WD"/user_de/*/"$1"; do [ -d "$d" ] && return 0; done
     return 1
 }
+if [ "$LIST" = 1 ]; then
+    for p in $(all_pkgs); do
+        if has_data "$p"; then printf '%s\thas data\n' "$p"; else printf '%s\tapk only\n' "$p"; fi
+    done
+    exit 0
+fi
 if [ -z "$PKGS" ]; then
     [ "$MODE" = all ] || die "name a package (or --all)"
     LIST=$(all_pkgs)

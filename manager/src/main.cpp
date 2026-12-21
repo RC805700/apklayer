@@ -469,6 +469,54 @@ public:
         });
     }
 
+    // the Waydroid import: its app list, and one import at a time with its log in the dialog
+    void refreshWaydroid() {
+        std::string script = manager::waydroidImportScript(cli_.exe());
+        if (script.empty()) return;
+        later([script, instance = cli_.instance] { return manager::runProgram({script, "--instance", instance, "--list"}); },
+              [this](const Result& r) {
+                  auto model = std::make_shared<slint::VectorModel<WaydroidEntry>>();
+                  for (const auto& row : manager::parseRows(r.out)) {
+                      if (row.empty()) continue;
+                      WaydroidEntry e;
+                      e.package = slint::SharedString(row[0]);
+                      e.has_data = row.size() > 1 && row[1] == "has data";
+                      model->push_back(e);
+                  }
+                  ui_->global<Backend>().set_waydroid_apps(model);
+                  if (r.status != 0) message(r.err.empty() ? "Could not list Waydroid's apps" : summary(r));
+              });
+    }
+
+    void importWaydroid(const std::string& package) {
+        auto& b = ui_->global<Backend>();
+        if (b.get_waydroid_running() || package.empty()) return;
+        std::string script = manager::waydroidImportScript(cli_.exe());
+        if (script.empty()) { message("The Waydroid import tool is not installed"); return; }
+        std::vector<std::string> argv = {script, "--instance", cli_.instance, package};
+        b.set_waydroid_running(true);
+        b.set_waydroid_output(slint::SharedString("Importing " + package + "\n"));
+        std::string cli = cli_.exe();
+        auto weak = slint::ComponentWeakHandle<AppWindow>(ui_);
+        std::thread([this, argv = std::move(argv), cli, weak] {
+            setenv("APKLAYER", cli.c_str(), 1);   // the script installs through this CLI
+            int status = manager::runProgramLines(argv, [this, weak](const std::string& line) {
+                slint::invoke_from_event_loop([this, weak, line] {
+                    if (!weak.lock()) return;
+                    auto& b = ui_->global<Backend>();
+                    b.set_waydroid_output(slint::SharedString(std::string(b.get_waydroid_output()) + line + "\n"));
+                });
+            });
+            slint::invoke_from_event_loop([this, weak, status] {
+                if (!weak.lock()) return;
+                auto& b = ui_->global<Backend>();
+                b.set_waydroid_running(false);
+                if (status != 0) b.set_waydroid_output(slint::SharedString(std::string(b.get_waydroid_output()) + "Import failed (" + std::to_string(status) + ")\n"));
+                b.invoke_refresh();
+            });
+        }).detach();
+    }
+
 private:
     std::vector<std::string> queue_;
 
@@ -502,6 +550,9 @@ private:
         b.on_install_path([this](slint::SharedString path) { std::string p(path); dropReplaced(p); action("Installing", {"install", p}, "", [p] { manager::dropImported(p); }, [this](const Result& r) { installed(r); }); });
         b.on_preview_path([this](slint::SharedString path) { preview(std::string(path)); });
         b.on_install_chooser([this] { chooseApk("open"); });
+        b.set_waydroid_available(!manager::waydroidImportScript(cli_.exe()).empty());
+        b.on_waydroid_refresh([this] { refreshWaydroid(); });
+        b.on_waydroid_import([this](slint::SharedString package) { importWaydroid(std::string(package)); });
         b.on_open_app([this](slint::SharedString pkg) {
             std::string p(pkg);
             message("Starting " + p);
@@ -748,24 +799,41 @@ int main(int argc, char** argv) {
         // the theme once the window has its own (the system's) scheme, which it would otherwise replace
         if (dark >= 0 && dark != ui->get_is_dark()) ui->invoke_toggle_theme();
         m.floor = m.started;
-        // scripted input: each label's control as a screen reader would press it (the last one: dialogs come after the pages)
-        for (std::string label : input) {
-            size_t eq = label.find('=');  // LABEL=TEXT types into a text field
-            std::string text = eq == std::string::npos ? "" : label.substr(eq + 1);
-            if (eq != std::string::npos) label.resize(eq);
-            std::optional<slint::testing::ElementHandle> target;  // a button's own label text matches too: the control, not its text
-            for (const auto& e : slint::testing::ElementHandle::find_by_accessible_label(ui, label))
-                if (e.accessible_role() != slint::language::AccessibleRole::Text) target = e;
-            if (!target) { fprintf(stderr, "apklayer-manager: nothing labelled %s\n", label.c_str()); slint::quit_event_loop(); return; }
-            if (eq == std::string::npos) target->invoke_accessible_default_action();
-            else target->set_accessible_value(slint::SharedString(text));
-            printf("apklayer-manager: %s %s\n", eq == std::string::npos ? "pressed" : "typed into", label.c_str());
-        }
-        if (waitPreview) { if (m.previewDone) settled(); else m.previewed = settled; }  // the file's preview, which may be shown before this timer
-        if (waitRefreshes == 0 && !waitPreview) { settled(); return; }
-        // the picture after the actions' own events (an app's start, a finished uninstall) reached the window, not after a guessed delay
-        if (waitRefreshes > 0) m.applied = [&] { if (++refreshes == waitRefreshes) settled(); };
-        slint::Timer::single_shot(std::chrono::minutes(3), [] { fputs("apklayer-manager: the refresh never came\n", stderr); slint::quit_event_loop(); });
+        // scripted input: each label's control as a screen reader would press it (the last one: dialogs come after the pages),
+        // one at a time and each waited for: a dialog's list may still be loading when the next click's control appears
+        auto index = std::make_shared<size_t>(0);
+        auto tries = std::make_shared<int>(0);
+        auto step = std::make_shared<std::function<void()>>();
+        *step = [&, index, tries, step] {
+            if (*index < input.size()) {
+                std::string label = input[*index];
+                size_t eq = label.find('=');  // LABEL=TEXT types into a text field
+                std::string text = eq == std::string::npos ? "" : label.substr(eq + 1);
+                if (eq != std::string::npos) label.resize(eq);
+                std::optional<slint::testing::ElementHandle> target;  // a button's own label text matches too: the control, not its text
+                for (const auto& e : slint::testing::ElementHandle::find_by_accessible_label(ui, label))
+                    if (e.accessible_role() != slint::language::AccessibleRole::Text) target = e;
+                if (!target) {
+                    if (++*tries < 25) { slint::Timer::single_shot(std::chrono::milliseconds(200), *step); return; }  // 5 s for it to appear
+                    fprintf(stderr, "apklayer-manager: nothing labelled %s\n", label.c_str());
+                    slint::quit_event_loop();
+                    return;
+                }
+                *tries = 0;
+                (*index)++;
+                if (eq == std::string::npos) target->invoke_accessible_default_action();
+                else target->set_accessible_value(slint::SharedString(text));
+                printf("apklayer-manager: %s %s\n", eq == std::string::npos ? "pressed" : "typed into", label.c_str());
+                slint::Timer::single_shot(std::chrono::milliseconds(400), *step);
+                return;
+            }
+            if (waitPreview) { if (m.previewDone) settled(); else m.previewed = settled; }  // the file's preview, which may be shown before this timer
+            if (waitRefreshes == 0 && !waitPreview) { settled(); return; }
+            // the picture after the actions' own events (an app's start, a finished uninstall) reached the window, not after a guessed delay
+            if (waitRefreshes > 0) m.applied = [&] { if (++refreshes == waitRefreshes) settled(); };
+            slint::Timer::single_shot(std::chrono::minutes(3), [] { fputs("apklayer-manager: the refresh never came\n", stderr); slint::quit_event_loop(); });
+        };
+        (*step)();
     });
     slint::run_event_loop();
     return status;
