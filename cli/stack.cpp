@@ -1,4 +1,5 @@
 #include "stack.h"
+#include "nested.h"
 #include "binder.h"
 #include "build_props.h"
 #include "sandbox.h"
@@ -140,6 +141,7 @@ void endShellUnlessShared(const Layout& l, const std::string& leaving) {
         if (pid && alive(atoi(pid->c_str()))) return;
     }
     terminate(shellPid(l));
+    terminate(nestedPid(l));  // the nested compositor of an X11 desktop (cli/nested.cpp), with the last window
 }
 
 // A process in a user namespace this user made (the sandbox's app processes: their environment is not readable, their command line an Android
@@ -350,7 +352,8 @@ static std::string deviceGraphicsProperties(const Instance& inst) {
         if (line.size() < 6 || line[0] != '[' || k == std::string::npos || line.back() != ']') continue;
         std::string key = line.substr(1, k - 1), value = line.substr(k + 4, line.size() - k - 5);
         bool wanted = key == "ro.hardware.egl" || key == "ro.hardware.vulkan" || key == "ro.board.platform" || key == "ro.opengles.version";
-        for (const char* prefix : {"ro.vendor.", "vendor.", "debug.mediatek."}) wanted = wanted || key.rfind(prefix, 0) == 0;
+        // ro.media.xml_variant.: which media_codecs*.xml the device reads (QTI: media_codecs_lahaina.xml); without it no device codecs are listed (graphics = device, the Halium default)
+        for (const char* prefix : {"ro.vendor.", "vendor.", "debug.mediatek.", "ro.media.xml_variant."}) wanted = wanted || key.rfind(prefix, 0) == 0;
         if (!wanted || value.empty()) continue;
         // MediaTek's EGL layer (libGLES_meow, a wrapper over Mali's) crashes SurfaceFlinger's dlopen under libdl_bio (docs/HALIUM.md): Mali's own does the work
         if (key == "ro.hardware.egl" && value == "meow" && exists("/vendor/lib64/egl/libGLES_mali.so")) value = "mali";

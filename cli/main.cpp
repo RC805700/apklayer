@@ -12,6 +12,7 @@
 #include "keymap.h"
 #include "binder.h"
 #include "daemon.h"
+#include "encrypt.h"
 #include "desktop.h"
 #include "flatpak.h"
 #include "gamemode.h"
@@ -48,7 +49,7 @@ int usage() {
           "                         device (Ubuntu Touch: default instance \"ut\"), the system apps, optional microG and F-Droid; prints `step <id> <state> <detail>`\n"
           "                         lines; --check changes nothing\n"
           "  setup --move-data <dir>  move ~/.local/share/apklayer (runtimes, apps, instances) to <dir> on a bigger file system, a symlink in its place\n"
-          "  keymap <package> list | clear | unset <key> | set tap|hold|swipe|joystick|look|stick|macro|pinch|toggle ... | profile | export | import  the key mapping of a touch-only game (docs/KEYMAP.md)\n"
+          "  keymap <package> list | clear | unset <key> | set tap|hold|swipe|joystick|look|stick|macro|pinch|toggle|auto ... | template <pkg> <name> | profile | export | import  the key mapping of a touch-only game (docs/KEYMAP.md)\n"
           "  reconvert <package> | --all-stale  convert an installed app again from its kept APKs (its data stays); --all-stale: every app converted\n"
           "                         with an older converter ABI (the stale column of list --tsv)\n"
           "  run <package|app.apk>  run an installed app (an .apk path is installed first)\n"
@@ -69,6 +70,7 @@ int usage() {
           "  stop [package]         stop the instance's Android services (apps end with them), or one app\n"
           "  instances              id, running, binder ready, root of every instance\n"
           "  instance create|remove <id>  make an instance (with the kernel binder: prints the setup it still needs) or remove it with its data\n"
+          "  encrypt enable [--remove-plaintext]|unlock|lock|status|disable|remove-plaintext  app data, storage and /data in a gocryptfs (passphrase on stdin; docs/ENCRYPTED-DATA.md)\n"
           "  instance autostart <id> [on [--no-start]|off]  always-on mode: a systemd user unit starts the instance (stack and hub) at login and keeps it up, its hub never\n"
           "                         exits when idle (background push, alarms, jobs); without on|off: prints the state\n"
           "  prop [list] | set KEY VALUE | unset KEY  the instance's Android property overrides (from its next start)\n"
@@ -123,6 +125,8 @@ int main(int argc, char** argv) {
     // started by an Android process (the hub: the spare, component hosts), the path layer is preloaded here too and spells a realpath below
     // $APKLAYER_STORAGE as /storage: this tool works with host paths (nativeEnv sets the variable again for what it starts)
     unsetenv("APKLAYER_STORAGE");
+    // gamescope names its socket in GAMESCOPE_WAYLAND_DISPLAY only (headless: no WAYLAND_DISPLAY at all; nested: the outer compositor's): windows go to gamescope
+    if (const char* gs = getenv("GAMESCOPE_WAYLAND_DISPLAY")) if (*gs) setenv("WAYLAND_DISPLAY", gs, 1);
     std::vector<std::string> args(argv + 1, argv + argc);
     bool inDaemon = !args.empty() && args[0] == "--no-daemon";  // apklayerd's own child: runs here
     if (inDaemon) args.erase(args.begin());
@@ -146,12 +150,20 @@ int main(int argc, char** argv) {
         setenv("APKLAYER_GAMEMODE", "1", 1);
         full[full.size() - args.size()] = args[0] = "run";
     }
+    if (args.size() == 3 && args[0] == "run" && args[1] == "--car") {  // car mode on first (the same instance's settings), then the launch
+        if (int r = system((std::string(argv[0]) + " --instance '" + id + "' car on >/dev/null").c_str()); r != 0) return 1;
+        args.erase(args.begin() + 1);
+        full.erase(std::find(full.begin(), full.end(), "--car"));
+    }
     if (args[0] == "vulkan-probe") return vulkanProbe();  // internal: the host Vulkan level, no layout needed (cli/vkprobe.cpp)
     Layout layout = Layout::detect(args[0] != "setup" && args[0] != "config" && args[0] != "keymap");  // setup sets the runtime up itself, after replacing a broken one; config needs none
     // a command runs in apklayerd when it runs (its processes are then the daemon's); the internal ones and the daemon itself stay here
     bool autostart = (args.size() >= 3 && args[0] == "instance" && args[1] == "autostart")  // systemctl --user is the user's, not apklayerd's
                      || (args[0] == "hub" && currentUnit().rfind("apklayer-instance@", 0) == 0);  // the always-on unit's hub is its main process, not apklayerd's child
-    static const std::set<std::string> kLocal = {"daemon", "stack-daemon", "stack", "exec", "sandbox-exec", "app-spare", "env", "setup", "config", "keymap", "vpn-guard", "adb"};
+    static const std::set<std::string> kLocal = {"daemon", "stack-daemon", "stack", "exec", "sandbox-exec", "app-spare", "env", "setup", "config", "keymap", "vpn-guard", "adb", "encrypt"};
+    static const std::set<std::string> kStarts = {"run", "open", "component-host", "hub", "stack-daemon", "stack", "exec", "app-spare", "install", "clear-data"};
+    if (kStarts.count(args[0]) && encryptedLocked(join(layout.dataHome, "apklayer/" + (id == "default" ? std::string("0") : id))))
+        die("instance " + id + " is locked (encrypted data): `apklayer --instance " + id + " encrypt unlock`");
     bool opens = args[0] == "open" && (args.size() == 2 || args.size() == 3);  // run with a host file as the intent's data (cli/open.cpp)
     if ((opens || (args[0] == "run" && args.size() == 2)) && !inDaemon) startLomiriAppShell(layout, id, args[0] == "run" ? args[1] : "");  // in the drawer launch's unit, before it is left
     bool local = kLocal.count(args[0]) && !(inFlatpak() && args[0] == "setup");  // the Flatpak's setup starts a stack: the daemon's, as every command's
@@ -185,6 +197,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (cmd == "inspect" && n == 3) return previewApk(layout, args[1], args[2]);
+    if (cmd == "encrypt") return encryptCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));
     if (cmd == "setup") return setupCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));
     if (cmd == "reconvert" && n == 2) return reconvert(layout, inst, args[1]);
     if (cmd == "run" && n == 2) {
@@ -220,6 +233,7 @@ int main(int argc, char** argv) {
     if (cmd == "instance" && n >= 3 && args[1] == "autostart") return autostartCommand(layout, std::vector<std::string>(args.begin() + 2, args.end()));
     if (cmd == "instance" && n == 3) return instanceCommand(layout, args[1], args[2]);
     if (cmd == "providers") return providersCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));
+    if (cmd == "car") return carCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));
     if (cmd == "settings") return settingsCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));
     if (cmd == "app" && n >= 3) return appCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));
     if (cmd == "prop") return propCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));

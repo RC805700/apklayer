@@ -48,7 +48,7 @@ public final class AppHost implements Runnable {
     private final Path describe;
     private Handler main;
     private boolean windowActive = true, stoppedByMinimize; // lifecycle driven by the window state
-    private final ActivityTask task = new ActivityTask(() -> windowActive);
+    private final ActivityTask task = new ActivityTask(() -> windowActive, o -> preOrient(o));
     private int logicalDpi; // 0: 160 x scale
     private int logicalW, logicalH, logicalScale = 100; // current window size in dp and scale %
     private int outputPxW, outputPxH;                    // the shell's output (screen) in pixels, 0: unknown
@@ -354,6 +354,7 @@ public final class AppHost implements Runnable {
         for (String tag; shell != null && (tag = shell.pollLayout()) != null; took = true) HostInputMethods.layout(tag);
         for (String clip; shell != null && (clip = shell.pollClipboard()) != null; took = true) text.clipboardIn(clip);
         for (ShellClient.ClipRich rich; shell != null && (rich = shell.pollClipboardRich()) != null; took = true) text.clipboard.in(rich);
+        for (ShellClient.Drop d; shell != null && (d = shell.pollDrop()) != null; took = true) HostDrop.drop(text.clipboard.read(d.clip(), true), d.x(), d.y());
         for (; !script.isEmpty() && script.firstKey() <= elapsed; took = true) scriptRunner.runStep(script.pollFirstEntry().getValue());
 
         long nextTask = looper.getNextScheduledTaskTime().toMillis();
@@ -426,6 +427,15 @@ public final class AppHost implements Runnable {
      * PLAN archive P2.3: a portrait/landscape request from the top activity (manifest screenOrientation or
      * setRequestedOrientation) reshapes the window. Other values keep the current shape.
      */
+    /** The first activity's manifest orientation turns the window (size and configuration) before its onCreate; followOrientation then finds nothing to turn. */
+    private void preOrient(int req) {
+        if (logicalW == 0 || !stack.isEmpty()) return;
+        boolean turn = ((req == 0 || req == 6 || req == 11) && logicalW < logicalH) || ((req == 1 || req == 7 || req == 12) && logicalW > logicalH);
+        if (!turn) return;
+        System.out.println("[apklayer] orientation " + (logicalW < logicalH ? "landscape" : "portrait") + " before onCreate");
+        hostResize(logicalH, logicalW, logicalScale, logicalDpi, 0);
+    }
+
     private void followOrientation() {
         if (stack.isEmpty() || logicalW == 0) return;
         int req = stack.peek().get().getRequestedOrientation();
@@ -455,6 +465,8 @@ public final class AppHost implements Runnable {
         AppHost host = running;
         if (host == null) return;  // before the first launch: the activities start with it
         if (host.shell != null && HostConfiguration.night() != null) host.shell.sendDecorDark(HostConfiguration.night());
+        if (host.shell != null && HostConfiguration.car() != host.lastCar && host.rawDpi != 0) host.hostResize(host.logicalW, host.logicalH, host.rawScale, host.rawDpi, host.rawNav);  // car mode: the density bump
+        host.lastCar = HostConfiguration.car();
         if (host.shell != null) host.shell.sendWindowMode(HostConfiguration.windowMode(), HostConfiguration.navbar());  // live: the shell restyles the window (bridge/shell/mobile.c)
         host.dispatchConfiguration(changes);
     }
@@ -591,7 +603,11 @@ public final class AppHost implements Runnable {
         }
     }
 
+    private boolean lastCar;
+    private int rawScale, rawDpi, rawNav;  // hostResize's arguments as the shell sent them, for a car mode change
+
     private void hostResize(int w, int h, int scalePct, int dpi, int navPx) {
+        rawScale = scalePct; rawDpi = dpi == 0 ? 160 * scalePct / 100 : dpi; rawNav = navPx;
         if (renderScale() != 100) {
             scalePct = Math.max(1, scaled(scalePct));
             // the frame budget of the display sink (bridge/hals/graphics/display.c, the same rule): at most 7680x4320 px
@@ -603,6 +619,7 @@ public final class AppHost implements Runnable {
             navPx = scaled(navPx);
         }
         if (dpi <= 0) dpi = 160 * scalePct / 100;
+        if (HostConfiguration.car()) dpi = dpi * HostConfiguration.carDensityPct() / 100;  // larger touch targets while driving
         int pw = w * scalePct / 100, ph = h * scalePct / 100;
         int wdp = dp(pw, dpi), hdp = dp(ph, dpi);
         HostInputDevices.install(pw, ph);  // its motion ranges are the window's pixels

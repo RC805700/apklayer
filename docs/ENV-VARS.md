@@ -32,7 +32,7 @@ Nothing else is a user option. The rest of this page is for people who work on a
 | `camera-mount` | `APKLAYER_CAMERA_MOUNT` | none | `[NAME:]DEGREES` the PipeWire cameras are turned on the display (portrait monitor: 90); the provider option `mount=` wins | |
 | `audio-output` | `APKLAYER_AUDIO_TARGET` | the default sink | the PipeWire/PulseAudio sink apps play to | |
 | `keystore-pam-service` | `APKLAYER_PAM_SERVICE` | login | the PAM service (/etc/pam.d) that checks the lock screen's password; any stack works (sssd, LDAP, FreeIPA); `apklayer-pamcheck` | |
-| `audio-input` | `APKLAYER_AUDIO_TARGET_IN` | the default source | the source apps record from | |
+| `audio-input` | `APKLAYER_AUDIO_TARGET_IN` | the default source | the source apps record from; a sink's name: its monitor, which is also what a playback-capture `AudioRecord` reads (docs/ANDROID-AUTO.md "Audio") | |
 
 Not here on purpose: the window style, colour scheme and the other host settings are `apklayer settings` (live in a running instance, also in the
 manager); the instance's GPU, binder, hardware providers and Android properties have commands of their own (`gpu`, `binder`, `providers`, `prop`).
@@ -59,6 +59,9 @@ Read where they are needed; set them for one command (`APKLAYER_RUNTIME_DEBUG=1 
 | `APKLAYER_CODEC_VIDEO_META` | `0`: the host decoder's appsink does not offer GstVideoMeta (decoders copy into the default layout again; A/B) |
 | `APKLAYER_CODEC_SYNC_VPX` | `1`: Codec2 VP8/VP9 on the old synchronous HostDecoder (waits for each picture); for the full old path add `APKLAYER_CODEC_VP9_SOFTWARE=1` |
 | `APKLAYER_COMPOSITOR_GPU` | the compositor's GPU (id or render node), where its dmabuf feedback names none (a nested or virtual KWin) |
+| `APKLAYER_BACKEND` | `auto` (default) `wayland` `x11` `nested`: where windows go; on an X11 desktop without Wayland a nested compositor is started (docs/X11.md) |
+| `APKLAYER_NESTED` | `12to11` or `weston`: the nested compositor on X11 (default: `12to11` when on PATH, else `weston`; docs/X11.md) |
+| `APKLAYER_NESTED_RENDERER` | `gl` or `pixman`: the nested weston's renderer (docs/X11.md) |
 | `APKLAYER_GPU` | the instance's GPU for one command (the persistent choice is `apklayer gpu set`) |
 | `APKLAYER_GPU_PRIORITY` | unset or `low`: app processes (Android app uids) create their GL contexts at `EGL_CONTEXT_PRIORITY_LOW_IMG` and their Vulkan queues at global priority LOW where the host driver offers it (aosp/hals/graphics/GpuPriority.h), so SurfaceFlinger, the shell's filter and framegen and the desktop compositor go first on a busy GPU; logcat `apklayer.egl` / `apklayer.vulkan` "GPU priority: ..." says what the driver gave. `default`: no priority asked (the earlier behaviour, the A/B switch) |
 | `APKLAYER_VULKAN_TEXTURE_EMULATION` | ASTC/ETC2 emulation of the Vulkan HAL on a device without them (TextureEmulation.cpp): `0` off, `force` on every device (group `vulkan-textures`) |

@@ -355,6 +355,9 @@ EGLContext eglCreateContext(EGLDisplay dpy, EGLConfig cfg, EGLContext share, con
         lowFailed = ctx == EGL_NO_CONTEXT;
     }
     if (ctx == EGL_NO_CONTEXT) ctx = make(a);  // also when only the priority was refused
+    // apklayer patch: hosts without EGL_EXT_create_context_robustness (Mesa virgl, llvmpipe) refuse EGL_CONTEXT_OPENGL_ROBUST_ACCESS with BAD_MATCH
+    // (Chromium's Dawn/WebGPU asks for it): the same context without robustness
+    if (ctx == EGL_NO_CONTEXT) ctx = make(filtered(a.data(), {0x31B2 /* ROBUST_ACCESS */, 0x31BD /* RESET_NOTIFICATION_STRATEGY */, 0x30BF /* EXT robust */}));
     if (lowFailed && ctx != EGL_NO_CONTEXT) ALOGW("GPU priority: the host refused an app context at LOW, made it at the default");
     if (ctx == EGL_NO_CONTEXT) {  // diagnosis: engines (bgfx) probe several versions, the last failure is the one they report
         EGLint err = host<EGLint (*)()>("eglGetError")();
@@ -504,6 +507,17 @@ __eglMustCastToProperFunctionPointerType eglGetProcAddress(const char* name) {
         {"eglGetFrameTimestampSupportedANDROID", (void*)eglGetFrameTimestampSupportedANDROID},
         {"eglPresentationTimeANDROID", (void*)eglPresentationTimeANDROID},
         {"eglCreatePlatformWindowSurface", (void*)eglCreatePlatformWindowSurface},
+        // the display entries: a library that loads this EGL directly (ANGLE in a WebView's GPU thread) resolves even the core names here, and the
+        // host's eglGetDisplay(EGL_DEFAULT_DISPLAY) gives it another display (or none) than the one eglInitialize accepts
+        {"eglGetDisplay", (void*)eglGetDisplay}, {"eglGetPlatformDisplay", (void*)eglGetPlatformDisplay}, {"eglGetPlatformDisplayEXT", (void*)eglGetPlatformDisplay},
+        // and the other core entries we override (pbuffer bit and visual ids of the configs, config order, robustness retry, pbuffer/window surfaces):
+        // ANGLE would get the host's raw ones from the host's eglGetProcAddress and see only window configs
+        {"eglChooseConfig", (void*)eglChooseConfig}, {"eglGetConfigAttrib", (void*)eglGetConfigAttrib}, {"eglCreateContext", (void*)eglCreateContext},
+        {"eglDestroyContext", (void*)eglDestroyContext}, {"eglMakeCurrent", (void*)eglMakeCurrent}, {"eglQueryContext", (void*)eglQueryContext},
+        {"eglCreateWindowSurface", (void*)eglCreateWindowSurface}, {"eglCreatePbufferSurface", (void*)eglCreatePbufferSurface},
+        {"eglDestroySurface", (void*)eglDestroySurface}, {"eglQuerySurface", (void*)eglQuerySurface}, {"eglSurfaceAttrib", (void*)eglSurfaceAttrib},
+        {"eglSwapBuffers", (void*)eglSwapBuffers}, {"eglSwapInterval", (void*)eglSwapInterval}, {"eglQueryString", (void*)eglQueryString},
+        {"eglGetError", (void*)eglGetError}, {"eglGetCurrentSurface", (void*)eglGetCurrentSurface}, {"eglReleaseThread", (void*)eglReleaseThread},
     };
     for (auto& o : ours) if (!strcmp(name, o.n)) return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(o.f);
     if (void* es1 = apklayer::egl::gles1ProcAddress(name)) return reinterpret_cast<__eglMustCastToProperFunctionPointerType>(es1);

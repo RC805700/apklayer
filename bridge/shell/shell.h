@@ -48,6 +48,7 @@
  *                109 CLIPBOARD      utf8 text: the system selection changed (a text-only selection, < 60 KB)
  *                130 CLIPBOARD_RICH the same for a selection with HTML and/or an image: the body of 60; the shell wrote the files into the
  *                                   directory above, the app reads and unlinks them (HTML <= 4 MB, image <= 16 MB)
+ *                131 DROP           {i32 id, i32 x, i32 y} (pixels) + the body of 130: a drag from the desktop was dropped here
  *                108 STATE          {i32 id, i32 flags}  bit0 = window active (focused), bit1 = minimized
  *                                    (apps pause on !active, stop on minimized, resume on active)
  *                114 DMABUF_RELEASE {i32 id, buf}: the compositor is done with that dmabuf buffer (it may be drawn into again)
@@ -119,6 +120,7 @@ enum { MSG_HELLO = 1, MSG_WINDOW_CREATE, MSG_FRAME, MSG_WINDOW_DESTROY,
 #define MSG_TABLET 117        /* shell -> app: a pen's event (tablet.c) */
 #define MSG_PAD_DEVICE 119    /* shell -> app: {i32 dev, i32 added (0: removed, nothing follows), vendor, product, version, naxes, has rumble, {code, min, max, flat, value}[naxes]} utf8 name (gamepad.c) */
 #define MSG_PAD_EVENT 120     /* shell -> app: {i32 dev, {i32 evdev type, code, value}*}: EV_KEY, EV_ABS and SYN_REPORT of a gamepad, to the focused window's app */
+#define MSG_DROP 131          /* shell -> app: {i32 id, x, y px} + the body of 130: a drag and drop from the desktop was dropped on the window (clipboard.c) */
 #define MSG_POINTER_CAPTURE 20 /* app -> shell: {own window id, on}: View.requestPointerCapture (pointerlock.c) */
 #define MSG_MOUSE 121         /* shell -> app: {id, MOUSE_*, a, b, x, y}: motion: a, b = captured deltas * 100; button: a = evdev code, b = pressed, x, y px */
 enum { MOUSE_MOTION = 0, MOUSE_BUTTON = 1, MOUSE_CAPTURE_LOST = 2 /* no capture on this compositor */ };
@@ -192,6 +194,7 @@ struct window {
     int text_input_enabled;
     char *sur_text;              /* the field's text as the host last reported it, with the cursor's byte offset: converts delete_surrounding_text (kept while the window has no input focus) */
     size_t sur_cursor;
+    int cur_x, cur_top, cur_bottom; /* the text cursor in the app's pixels (bottom 0: not reported yet) */
     int ime_hidden;              /* the app asked to hide the keyboard (hideSoftInputFromWindow): text-input-v3 disabled until a show or a new field */
     int input_type, ime_options; /* the focused field's EditorInfo (MSG_TEXT_INPUT): the keyboard's layout and Enter key */
     int ime_px;                 /* app pixels the host's on-screen keyboard covers at the bottom (maliit.c): the app's IME inset (CONFIGURE) */
@@ -321,6 +324,13 @@ int clip_new_file(const char *ext, char *path, size_t size);  /* a new 0600 file
 void clipboard_set_rich(struct client *c, const uint8_t *p, size_t len);
 /* clipboard.c: become the selection owner with these malloc'ed buffers (taken over; html and img may be NULL) */
 void clipboard_publish(struct client *c, char *text, size_t tlen, char *html, size_t hlen, char *img, size_t ilen, const char *img_mime, char *uris, size_t ulen, const char *files_dir);
+const char *clipboard_source_data(const char *mime, size_t *len);  /* clipboard.c: our selection's bytes for a mime, NULL if none */
+/* xclip.c: the X CLIPBOARD bridge of the nested route (APKLAYER_XCLIP=1) */
+void xclip_init(void);
+int xclip_fd(void);
+void xclip_poll(void);
+void xclip_own(struct client *c);
+uint32_t xclip_serial(uint32_t input_serial);
 void clipboard_pollfds(struct pollfd *p);
 void clipboard_dispatch(struct pollfd *p);  /* clipboard.c */
 #define MALIIT_FDS 4 /* maliit.c: its GMainContext's descriptors */
@@ -329,6 +339,7 @@ void maliit_dispatch(struct pollfd *p);
 void maliit_enable(struct window *w, int enable);  /* maliit.c: the host keyboard without zwp_text_input_v3 (enable 2: show it again, 4: hide it) */
 void maliit_surrounding(struct window *w, int cursor, int anchor, const char *text, size_t len);  /* the field's text around the cursor */
 void text_input_surrounding(struct window *w, int cursor, int anchor, const char *text, size_t len);  /* textinput.c: set_surrounding_text */
+void text_input_cursor(struct window *w, int x, int top, int bottom);  /* textinput.c: set_cursor_rectangle */
 void text_input_send(struct window *w, int before, int after, const char *commit, const char *preedit);  /* textinput.c: one MSG_IME */
 void client_flush(struct client *c);  /* client.c: send what waits in the client's queue */
 int send_msg(struct client *c, uint32_t type, const int32_t *v, int n);  /* client.c */
@@ -480,6 +491,7 @@ void window_display_changed(struct window *w);   /* the outputs changed: style (
 void window_nav_visible(struct window *w, int visible);  /* MSG_NAVBAR */
 void window_nav_layer(struct window *w);  /* MSG_NAVBAR_LAYER */
 void window_gamemode(int on);  /* MSG_GAMEMODE */
+int gamemode_wanted(void);  /* game mode on: GAMESCOPE_WAYLAND_DISPLAY, APKLAYER_GAMEMODE or `apklayer gamemode` */
 void window_set_fullscreen(struct window *w, int on);  /* MSG_FULLSCREEN */
 void window_nav_action(struct window *w, int button);    /* a navigation bar button (NAV_*) was pressed */
 void window_send_back(struct window *w, int from_navbar); /* pointer.c: KEYCODE_BACK down and up (from_navbar: KEYMETA_NAVBAR) */

@@ -13,6 +13,9 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 
 ## Bugs
 - App startup speed: a heavy arm64 app (Ajax PRO, 2026-12-21) takes ~29 s to its first window. `-Dapklayer.perf` marks on the owner's x86_64 desktop: app class loader 3.3 s, hub registration 2.1 s, the app's own Application.onCreate 16.2 s (its native libraries through the translator - libajax-uclw-lib.so alone 7 s - WebRTC, Realm, Crashlytics), activity resumed 3.4 s, first frame draw 4.5 s (HWUI "Davey! 4516 ms"). Lite translation is no win (onCreate 14.5 s but loader 4.3 s); the spare JVM was taken (target received 0 ms). Investigate what our side can make faster: the class loader build, the hub registration, the first frame. Ajax PRO is maybe the heaviest case; measure a mid-size app too.
+- Drag and drop: desktop -> app works; hover feedback (DRAG_LOCATION before the drop) and app -> desktop drags are not done.
+- X11: 150 % untried on a real 150 % desktop; a hub dialog's owner app is guessed (HubInstallDialog should name it), untried in mobile style.
+- Ubuntu Touch haydn: release the camera/codec libs (av 0001-0009); X23 recheck (also its codec list with the CLI's `ro.media.xml_variant.` copy).
 - videoview passes on the MacBook with APKLAYER_GPU=renderD129 (AMD LINEAR path, 2026-12-16); the test does not assert which GPU ran.
 - Frame generation: first picture of a pair 13-15 ms at 1080p is GPU work (ZeroFG 6 + GL passes 3-4 + CPU 2 ms); only a cheaper flow would shrink it.
 - 25 stale dbus-daemon sessions on the MacBook (owner's).
@@ -95,3 +98,4 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 ## x86_64 (2026-12-15)
 - arm32 apps on x86_64 (docs/ARM32.md): JNI, GL, Vulkan, sound, codec, camera, touch, keyboard and Back work (group arm32-input, Intel and AMD), NativeActivity and host name lookup too (runtime 0.5.19, in the prebuilts, not released yet: 0.5.18 lacks them); open: gamepads, large video.
 - Two builds on one machine delete each other's AOT cache, and it is not made again (CHANGELOG 2026-12-15).
+- Manager: phone click and screenshot of the paged manager (screen locked); cards taller than a landscape phone still scroll; 3840x2160 not shot.

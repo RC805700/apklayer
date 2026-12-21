@@ -7,6 +7,7 @@
 #include "binder.h"
 #include "cds.h"
 #include "halium.h"
+#include "nested.h"
 #include "providers.h"
 #include "sandbox.h"
 #include "vkprobe.h"
@@ -305,11 +306,14 @@ NativeEnv nativeEnv(const Layout& layout, const Instance& instance) {
     const std::string& n = layout.native;
     const std::string& l = layout.androidLibs;
     env["XDG_RUNTIME_DIR"] = layout.runtimeHome;
-    const char *session = getenv("XDG_SESSION_TYPE");
-    if (!session && env.count("WAYLAND_DISPLAY")) session = "wayland";
-    if ((!session || strcmp(session, "x11")) && !env.count("WAYLAND_DISPLAY")) env["WAYLAND_DISPLAY"] = "wayland-0";
-    /* X11 sessions: DISPLAY and XAUTHORITY must reach the shell (startShell inherits env). */
-    (void)session;
+    // An X11 desktop with the native X11 shell (bridge/shell-x11, chosen by Layout::shellBinary):
+    // no nested compositor - DISPLAY and XAUTHORITY reach the shell (startShell inherits env).
+    // Elsewhere the nested route starts a compositor when there is no Wayland one (cli/nested.cpp).
+    if (layout.shellBinary() == join(layout.build, "bridge/shell/apklayer-shell")) {
+        displayBackend(layout);
+        if (const char* wd = getenv("WAYLAND_DISPLAY")) env["WAYLAND_DISPLAY"] = wd;
+        if (!env.count("WAYLAND_DISPLAY")) env["WAYLAND_DISPLAY"] = "wayland-0";
+    }
     haliumEnvDefaults(env, layout);
     // NVIDIA's GL shader cache: the default (~/.cache/nvidia/GLCache, 128 MB, shared with every program) was nearly full with apklayer's alone, so
     // shaders were compiled again; apklayer's own, 1 GB, not trimmed by the driver. The user's own setting wins; a sandboxed app keeps its view's cache

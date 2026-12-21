@@ -291,6 +291,24 @@ public final class HubClient {
         return HubProtocol.call(hub, HubProtocol.DESCRIPTOR, HubProtocol.USB_OPEN, request -> request.writeString(device), reply -> reply.readTypedObject(android.os.ParcelFileDescriptor.CREATOR));
     }
 
+    /** ConnectivityManager.requestNetwork with a Wi-Fi specifier (HubWifi): "join" -> "interface\taddress"; "leave" -> "". */
+    String wifi(String op, String ssid, String bssid, String key) {
+        return HubProtocol.call(hub, HubProtocol.DESCRIPTOR, HubProtocol.WIFI, request -> { request.writeString(op); request.writeString(ssid); request.writeString(bssid); request.writeString(key); }, reply -> reply.readString());
+    }
+
+    /** UsbManager.getAccessoryList: the six strings of the attached accessory (HubUsbAccessory), null for none. */
+    String[] usbAccessory() {
+        return HubProtocol.call(hub, HubProtocol.DESCRIPTOR, HubProtocol.USB_ACCESSORY, request -> { request.writeString("get"); request.writeBoolean(false); }, reply -> reply.readInt() == 0 ? null : reply.createStringArray());
+    }
+
+    boolean usbAccessoryPermission(boolean ask) {
+        return HubProtocol.call(hub, HubProtocol.DESCRIPTOR, HubProtocol.USB_ACCESSORY, request -> { request.writeString("permission"); request.writeBoolean(ask); }, reply -> reply.readBoolean());
+    }
+
+    android.os.ParcelFileDescriptor usbAccessoryOpen() {
+        return HubProtocol.call(hub, HubProtocol.DESCRIPTOR, HubProtocol.USB_ACCESSORY, request -> { request.writeString("open"); request.writeBoolean(false); }, reply -> reply.readTypedObject(android.os.ParcelFileDescriptor.CREATOR));
+    }
+
     /** Activity.requestPermissions: per name HostRuntimePermissions' GRANTED, DENIED_ONCE or DENIED; waits for the person's answers. */
     int[] requestPermissions(String[] names) {
         return HubProtocol.call(hub, HubProtocol.DESCRIPTOR, HubProtocol.PERMISSIONS_REQUEST, request -> request.writeStringArray(names), reply -> reply.createIntArray());

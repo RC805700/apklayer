@@ -84,7 +84,8 @@ rich_seen = [0]
 def press_until(text):
     """A real key until the app logs `text`: the desktop is shared and its keyboard focus may sit in another window for a moment (the key press is lost then)."""
     for _ in range(8):
-        instance.keys('key:30', stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        if os.environ.get('APKLY_NESTED_KEYS'): instance.inject('hello.clip', 'focus', 'key:30')  # a private compositor (no libinput): the shell's own key path
+        else: instance.keys('key:30', stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
         try: return wait('app', text, 4)
         except AssertionError: pass
     return wait('app', text, 4)
@@ -250,8 +251,13 @@ try:
 
     # the other way: the desktop's 5 MB HTML and 17 MB image never reach the app; the next clip is the text alone
     mark = len(history)
-    copy('text/html', b'<p>' + b'0123456789abcdef' * (5 << 16))
-    copy('image/png', b'\x89PNG' + bytes(17 << 20))
+    for mime, body in (('text/html', b'<p>' + b'0123456789abcdef' * (5 << 16)), ('image/png', b'\x89PNG' + bytes(17 << 20))):
+        offers = lambda: (Path(instance.LOGDIR) / 'shell.log').read_text(errors='replace').count('clipboard selection offered')
+        before, end = offers(), time.monotonic() + 20  # wl-copy reads all of stdin before it takes the selection: a later copy must not overtake it
+        copy(mime, body)
+        while offers() == before:  # not wl-paste: on GNOME its popup takes the focus wl-copy needs
+            assert time.monotonic() < end, mime + ' never became the selection'
+            selector.select(0.2)
     copy('text/plain;charset=utf-8', b'after-big-' + NONCE)
     got = wait('app', 'text=after-big-' + NONCE.decode())
     assert 'html=null' in got and 'image=' not in got, got

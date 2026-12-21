@@ -29,8 +29,11 @@ final class ActivityTask {
     /** Until then an empty stack does not end the run (a launcher activity that finished itself, its real screen still to come). */
     long graceUntilMs;
 
-    ActivityTask(BooleanSupplier windowActive) {
+    private final java.util.function.IntConsumer preOrient;  // AppHost.preOrient
+
+    ActivityTask(BooleanSupplier windowActive, java.util.function.IntConsumer preOrient) {
         this.windowActive = windowActive;
+        this.preOrient = preOrient;
         current = this;
     }
 
@@ -148,6 +151,7 @@ final class ActivityTask {
             Activity top = stack.isEmpty() ? null : stack.peek().get();
             if (HostInstallIntents.handle(intent, wantsResult ? top : null)) return;  // the package installer's activities are the hub's
             if (top != null && HostVpnIntents.handle(intent, top, wantsResult)) return;  // VpnService.prepare()'s consent dialog is the hub's
+            if (top != null && HostProjection.handle(intent, top, wantsResult)) return;  // the screen-capture consent (audio playback capture)
             if (HostPortals.open(intent)) return;
             if (top != null && HostPortals.requestPermissions(intent, request == null ? -1 : request.requestCode, top)) return;
             if (top != null && HostPortals.requestRole(intent, top, wantsResult)) return;
@@ -220,6 +224,7 @@ final class ActivityTask {
         // the manifest's screenOrientation is the activity's requested orientation from the start (Robolectric starts it at -1): AppHost.followOrientation
         // reshapes the window, so a landscape-locked game gets a landscape surface and landscape pointer coordinates
         if (info.screenOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) built.get().setRequestedOrientation(info.screenOrientation);
+        if (bottom) preOrient.accept(info.screenOrientation);  // the window has that shape before onCreate, as Android starts it: no relaunch for the turn
         android.os.Bundle savedState = intent.getBundleExtra(SAVED_STATE);  // a restarted activity gets what it saved before its process died
         intent.removeExtra(SAVED_STATE);
         own.removeExtra(SAVED_STATE);

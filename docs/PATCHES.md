@@ -12,6 +12,11 @@ additions (`JdkPatch`/`JdkMembers`, and `JdkIdentityPatch` with its templates `J
 Rule: keep a patch thin, mark it inline "apklayer patch" (in its header, and in the code where the change is not in a patch file),
 and list it here. (2026-11-14: JdkIdentityPatch also rewrites plain IndexOutOfBoundsException(String) messages to libcore's "Index: 5, Size: 3", an apklayer patch like the others.) The M1 seed's patch log is in `archive/seed-m1/docs/PATCHES.md` at git tag `archive-last`.
 
+## 12to11 (`patches/12to11/`, applied by hand by whoever builds 12to11, docs/X11.md; fork fish4terrisa-MSDSM at 808ed7f)
+| Patch | Purpose |
+|---|---|
+| 0001-kde-desktop-file | set `_KDE_NET_WM_DESKTOP_FILE` (`DESKTOP_FILE_PREFIX` + app id) so KWin shows the app's icon |
+
 ## bionic_translation (`patches/bionic_translation/`)
 | Patch | Purpose |
 |---|---|
@@ -52,6 +57,7 @@ and list it here. (2026-11-14: JdkIdentityPatch also rewrites plain IndexOutOfBo
 | 0092-cond-signal-one-waiter | `pthread_cond_signal` is glibc's own (one waiter) again on glibc 2.41+ (gnu_get_libc_version, read once); on older glibc (BZ #25847 lost wakeups) and non-glibc it stays 0015's broadcast. `APKLAYER_COND_SIGNAL=0` always broadcasts, `=1` always one waiter (replaces 0088's env hunk; 0088 untouched). Test tests/native/cond-churn |
 | 0093-jvm-stack-zones | `pthread_create` with a stack size the app chose adds 32 pages: HotSpot keeps its guard and shadow zones (24 pages) inside the thread's stack, and a smaller thread's AttachCurrentThread returned JNI_ERR (StackOverflowError in the Thread constructor; YouTube 21.49's 48 KiB threads aborted at start, `util.cc` "Check failed: result == JNI_OK"). `pthread_attr_getstacksize` still reads the size set. Test tests/native/attr-jvm-zones |
 | 0094-pthread-unwrapped-entries | The entries that fell through to glibc with a bionic object (glibc wrote into its words): `pthread_rwlock_{try,timed,clock}{rd,wr}lock`, `pthread_mutex_clocklock/timedlock_monotonic_np/lock_timeout_np`, `pthread_mutexattr_gettype/setpshared/getpshared`, `pthread_condattr_getclock/setpshared/getpshared`. Barriers and spinlocks stay glibc's (bionic's objects are at least as large, used in place). Test tests/native/pthread-entries |
+| 0095-funopen64 | bionic `funopen`/`funopen64` over glibc `fopencookie` (Chromium 162 WebView library imports it) |
 | ANGLE 0001-use-host-safe-tls-for-vulkan | Android Vulkan ANGLE uses thread_local context storage because Android's GL TLS slot overlaps glibc's `multiple_threads` field on apklayer's x86_64 host |
 | ANGLE 0002-disable-nvidia-android-deferred-swapchain | avoid passing Android loader-owned swapchain handles to the host NVIDIA Vulkan driver during deferred image creation |
 | ANGLE 0003-disable-nvidia-android-present-fences | avoid NVIDIA Android WSI `vkGetFenceStatus` returning `VK_ERROR_OUT_OF_HOST_MEMORY` while ANGLE cleans up present history; use queue serial tracking |
@@ -124,6 +130,9 @@ Build flags: upstream builds it with Meson's default buildtype (debug, -O0); mes
 | frameworks/av/0005-codec2-igba-allocate-status | Codec2 reports Binder and allocator status when a surface buffer allocation fails |
 | frameworks/av/0004-audiopolicy-call-audio-activity | the audio policy service answers a private transaction (system uid only): per uid, a started voice communication player / unsilenced recorder (what AudioService's activity monitors give; HubCallAudio) |
 | frameworks/av/0006-ndk-datasource-end-of-stream | NdkDataSource::readAt maps the app's -1 (NDK: end of stream) to ERROR_END_OF_STREAM, so CallbackDataSource keeps the bytes of a read that ends at the file end (AMediaExtractor_setDataSourceCustom gave no tracks) |
+| frameworks/av/0007-ccodec-null-input-surface | CCodec::createInputSurface answers onInputSurfaceCreationFailed when there is no input surface (HAL input surface off, no OMX) instead of dereferencing null (SIGSEGV on MediaCodec.createInputSurface()). Not built into the staged lib yet; AIDL hosts avoid the path with `debug.stagefright.c2inputsurface=1` in apklayer.prop |
+| frameworks/av/0008-codec2-client-default-service-manager | Halium: the Codec2 client lists the device's HIDL store again (libhidl 0006 hid it). Not in the prebuilts yet |
+| frameworks/av/0009-camera-hidl-drop-newer-byte-tags | Halium: capture requests to a HIDL camera HAL carry no byte tags newer than Android 13 (haydn refused every request) |
 | frameworks/base/0001-media-player-native-parcels | MediaPlayer JNI: callback Parcels from apklayer NativeParcel |
 | frameworks/base/0002-settingsprovider-ssaid-by-package-uid | SettingsProvider: the SSAID lookup keyed by the package uid, not the (isolated) caller uid |
 | frameworks/native/0001-libbinder-no-security-context | libbinder without kernel security contexts |
@@ -576,3 +585,11 @@ Numbers 0211-0225 are PROPOSED here (the round-4 diffs label themselves differen
 - HubPackages.holds (2026-12-16): a requested signature-protection permission is also granted to an app whose signer equals the declaring package's (microG Companion and Services' READ_SETTINGS); before only the privileged allowlist held signature permissions.
 
 - `runtime/patches/dalvik/system/BaseDexClassLoader.java`, `AppClassLoader.getResources`: apklayer patch, `META-INF/services/androidx.test.*` come only from the app loader (hides the sandbox providers from a test runner, am instrument).
+
+## EGL HAL (aosp/hals/graphics/egl)
+| Patch | Purpose |
+|---|---|
+| apklayer patch: eglCreateContext without robustness | the host refuses EGL_CONTEXT_OPENGL_ROBUST_ACCESS (no EGL_EXT_create_context_robustness: Mesa virgl, llvmpipe): the same context is created without it (Dawn/WebGPU asks for it) |
+
+## WebView switch file (cli/run.cpp)
+- `--disable-features=PartitionAllocAndroidFastTls` always written (merged into a user's `--disable-features=`): Chromium 162 reads PartitionAlloc's thread cache from bionic TLS_SLOT_APP (fs:0x10); on the x86_64 host that is glibc's `self`, the renderer initialised the TCB as a cache (SIGSEGV, exit 139, found by a gdb watchpoint on the thread pointer).

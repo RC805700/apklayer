@@ -144,6 +144,10 @@ run = ["tests/vm/settings.sh"]
 apps = ["hello-devices"]
 run = ["tests/vm/devices.sh"]
 
+[orient-start]  # a manifest screenOrientation without configChanges: one onCreate, already turned (no relaunch); a later request still recreates once
+apps = ["hello-orient"]
+run = ["python3 -u tests/vm/orient-start.py"]
+
 [camera]
 apps = ["hello-camera"]
 run = ["tests/vm/camera.sh", "tests/vm/camera-reload.sh", "python3 -u tests/vm/camera-portrait.py", "CAMERA1=1 python3 -u tests/vm/camera-portrait.py"]
@@ -251,6 +255,11 @@ alone = true
 apps = ["hello-files"]
 needs = ["com.android.providers.media.module", "com.android.externalstorage"]
 run = ["APKLAYER_SANDBOX=1 tests/vm/volumes.py"]
+
+[car-mode]
+# car mode (docs/CAR.md): uiMode type CAR, UiModeManager, enter/exit broadcasts, density +25 %, the driving state refusing a non-distraction-optimized activity, the car launcher's categories
+apps = ["hello-car"]
+run = ["python3 -u tests/vm/car-mode.py"]
 
 [ui]
 # `apklayer ui` for CI jobs (cli/ui.cpp, HubUi, HostUiAutomation): wait, uiautomator XML dump, tap/text/key/find/gone by selector, through the CLI only
@@ -665,6 +674,7 @@ run = ["python3 -u tests/vm/audio-uid.py"]
 
 [audio-backend-swap]
 # the HAL's backend table: a stack started with no sound server (PipeWire backend) uses a PulseAudio-only server started later, per stream
+apps = ["hello-native-aaudio"]
 alone = true
 run = ["python3 -u tests/vm/audio-swap.py"]
 
@@ -805,6 +815,10 @@ run = ["python3 -u tests/vm/input-wheel-pen.py"]
 apps = ["hello-keymap"]
 run = ["python3 -u tests/vm/keymap-pad.py"]
 
+[gamepad-profiles]  # a touch-only game on a gamepad (Steam Deck): profile templates (`keymap template`), the D-pad and back paddles as controls, the pad editor (Back+Start, no keyboard), a Steam-launched app starts mapped and the raw Valve pad stays hidden (docs/KEYMAP.md "Gamepad profiles")
+apps = ["hello-keymap"]
+run = ["python3 -u tests/vm/gamepad-profiles.py"]
+
 [keymap-mouse]  # mouse look with a real (uinput) mouse through Mutter: pointer lock, relative motion, a mapped button
 apps = ["hello-keymap"]
 run = ["python3 -u tests/vm/keymap-mouse.py"]
@@ -901,6 +915,11 @@ silence = 400
 apps = ["hello-autofill-app"]
 run = ["python3 -u tests/vm/autofill-keepassdx.py"]
 silence = 400
+[encrypted-data]
+# `apklayer encrypt enable|unlock|lock|status|disable` (cli/encrypt.cpp, docs/ENCRYPTED-DATA.md): data in a gocryptfs; ciphertext and names unreadable in the backing dir, wrong passphrase and a locked start refused. Needs gocryptfs + fuse3 on the VM
+apps = ["hello-files"]
+setup = ["command -v gocryptfs >/dev/null && command -v fusermount3 >/dev/null || { echo 'apt install gocryptfs fuse3'; exit 1; }"]
+run = ["tests/vm/encrypted-data.sh"]
 [adb]
 # `apklayer adb on` (cli/adb.cpp, adb_services.cpp, adb_auth.cpp): the instance as an adb device (emulator-<n>), through the system `adb` client (apt: adb)
 apps = ["hello-input", "hello-instr"]
@@ -930,3 +949,63 @@ run = ["tests/vm/print2.sh"]
 optional = true
 silence = 1800
 run = ["python3 -u tests/vm/adb-gradle.py"]
+
+[android-auto]
+# docs/ANDROID-AUTO.md: AARE (Android Auto phone side, GPL-3, fetched by sha256 from data/downloads.json) + its headless desktop head unit over loopback TCP: AAP handshake, video channel, H.264 Surface encoder, head unit key; hello-encsurface: the encoder alone. Needs java and ffmpeg on the VM.
+apps = ["hello-encsurface"]
+alone = true
+run = ["python3 -u tests/vm/android-auto.py"]
+[android-auto-touch]
+# docs/ANDROID-AUTO.md "Touch": a tap of the headless head unit (tap:X,Y) reaches AARE's car UI (Presentation on a VirtualDisplay): "first touch from the car" in AARE's log, the decoded snapshots differ in the content area after the tap and not without it. Needs java and ffmpeg on the VM.
+apps = []
+alone = true
+run = ["python3 -u tests/vm/android-auto-touch.py"]
+
+[android-auto-audio]
+# docs/ANDROID-AUTO.md "Audio": another app plays a 440 Hz sine (hello-tone); AARE's playback capture sends it to the headless head unit, which plays it on a null sink of a private PipeWire server: frequency and level are checked, no loudspeaker involved. Needs java, ffmpeg, pipewire, wireplumber, pipewire-pulse, pactl, parec.
+apps = ["hello-tone"]
+alone = true
+run = ["python3 -u tests/vm/android-auto-audio.py"]
+
+[x11]  # apklayer on an X11 desktop with no Wayland compositor: private Xvfb + openbox, the nested weston (cli/nested.cpp, docs/X11.md); skips without Xvfb/openbox/xdotool/weston
+apps = ["hello-input", "hello-clip"]
+run = ["python3 -u tests/vm/x11.py"]
+
+[dnd]  # drag and drop from an X11 drag source into an app through 12to11 (docs/X11.md); skips without 12to11/Xvfb/openbox/xdotool/python3-gi
+apps = ["hello-drop"]
+run = ["python3 -u tests/vm/dnd.py"]
+
+[dnd-wayland]  # the same drops from a Wayland drag source (GTK3, wl_data_device) on the desktop compositor, no 12to11 (docs/X11.md); real pointer input: Super+Left/Right tile the two windows
+apps = ["hello-drop"]
+run = ["python3 -u tests/vm/dnd-wayland.py"]
+alone = true
+
+[vdisplay]
+# DisplayManager.createVirtualDisplay made real (HostVirtualDisplays, display_runtime.c): a Presentation on a VirtualDisplay over an ImageReader's Surface, its colour read back (docs/ANDROID-AUTO.md)
+apps = ["hello-vdisplay"]
+run = ["python3 -u tests/vm/vdisplay.py"]
+
+[android-auto-usb]
+# docs/ANDROID-AUTO.md "Wired": AARE over a USB accessory without a phone: apklayer-aoa (configfs + FunctionFS gadget on usbip's virtual controller, `apklayer car usb on`), the hub's UsbAccessory support, a libusb car shim (tests/vm/aoa-car.c) bridging the accessory's bulk endpoints to AARE's headless head unit. Needs sudo -n, usbip tools, libusb-1.0-0-dev, gcc, java, ffmpeg.
+apps = []
+alone = true
+run = ["python3 -u tests/vm/android-auto-usb.py"]
+
+[android-auto-wireless]
+# docs/ANDROID-AUTO.md "Wireless": AARE (unmodified) as the phone, a TEST car on bumble's virtual Bluetooth controllers (/dev/vhci, real bluetoothd and kernel RFCOMM): pairing, the Android Auto wireless SDP service, RFCOMM WPP messages (WifiStartRequest, WifiInfoResponse...), a WifiNetworkSpecifier join (hub TEST MODE: the loopback stands in for the car's access point), TCP to the car's AAP server, AARE's desktop head unit decodes video. Needs sudo -n, bluetoothd, hci_vhci, java, ffmpeg and APKLAYER_BUMBLE_PYTHON (a python venv with bumble).
+apps = []
+alone = true
+run = ["python3 -u tests/vm/android-auto-wireless.py"]
+
+[aoa-gadget]
+# docs/ANDROID-AUTO.md "Wired", the layer below the apps: apklayer-aoa's gadget (configfs + FunctionFS on usbip's virtual controller) and the libusb car shim: AOA probe, strings, START, re-enumeration as 18d1:2d00, the daemon's events and data connections, bytes both ways through the bulk endpoints. No apklayer instance. Needs sudo -n, usbip tools, libusb-1.0-0-dev, gcc.
+apps = []
+alone = true
+run = ["python3 -u tests/vm/aoa-gadget.py"]
+
+[webview-162]
+# `apklayer setup --webview 162` (Chromium 162 snapshot, ~450-520 MB download), webview + webgpu assertions against it, then back to the shipped provider; compute is SKIPped where the host GL has no ES 3.1 compute (docs/WEBGPU.md)
+apps = ["hello-wvprobe"]
+needs = ["com.android.webview"]
+optional = true
+run = ["python3 -u tests/vm/webview162.py"]
