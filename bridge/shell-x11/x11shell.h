@@ -146,6 +146,7 @@ struct window {
     size_t map_len;
     int map_w, map_h;          /* the shm buffers' size, fixed at creation (the file does not grow on a resize) */
     int shm_fd;
+    int last_buf, have_last;   /* the last shown shm frame, to show again when the server loses it (Expose) */
     xcb_shm_seg_t shm_seg;
     struct xcb_image_t *img[2];
     int shm_slot;
@@ -197,6 +198,7 @@ struct window *window_for_window(xcb_window_t xw);
 void window_create(struct client *c, int id, int width, int height, const char *path, const char *title);
 void window_destroy(struct window *w);
 void window_frame(struct window *w, int buf, const int32_t *damage);
+void window_expose(struct window *w);
 void window_dmabuf_frame(struct window *w, const int32_t *m, const int *fds, int nfds);
 void window_gralloc_frame(struct window *w, const int32_t *m, uint32_t len, const int *fds, int nfds);
 void window_gamemode(int on);

@@ -152,6 +152,11 @@ static void window_event(xcb_generic_event_t *ev)
         if (w) keymap_overlay_follow(w);   /* the editor's overlay sits over the window's content */
     } else if (type == XCB_EXPOSE) {
         keymap_overlay_event(ev);
+        /* the last of an Expose series: the window's content was lost (first map, a WM
+         * reparent/resize) - the shm frame the app sent once is shown again */
+        xcb_expose_event_t *e = (void *)ev;
+        struct window *w = window_for_window(e->window);
+        if (w && e->count == 0) window_expose(w);
     } else if (type == XCB_CLIENT_MESSAGE) {
         xcb_client_message_event_t *e = (void *)ev;
         struct window *w = window_for_window(e->window);

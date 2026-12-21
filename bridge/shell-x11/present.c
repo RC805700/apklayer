@@ -316,9 +316,10 @@ void window_gralloc_frame(struct window *w, const int32_t *m, uint32_t len, cons
 /* shm frames (WINDOW_CREATE carries a file of two ARGB buffers): a wl_buffer's release
  * is MSG_RELEASE to the app. The file's buffers keep their creation size, also after a
  * resize of the window (the app then draws through dmabufs). */
-void window_frame(struct window *w, int buf, const int32_t *damage)
+/* Copies the shm frame buf onto a fresh pixmap and shows it. release: the app gets
+ * MSG_RELEASE back when the show completes (a repaint of the same frame must not). */
+static void shm_show(struct window *w, int buf, int release, const int32_t *damage)
 {
-    if (!w->map) return;
     size_t bytes = (size_t)w->map_w * w->map_h * 4;
     if (!bytes || (size_t)buf * bytes + bytes > w->map_len) return;
     xcb_pixmap_t p = blank_pixmap(w, w->map_w, w->map_h);
@@ -328,5 +329,21 @@ void window_frame(struct window *w, int buf, const int32_t *damage)
         xcb_image_put(xc, p, get_gc(), img, 0, 0, 0);
         xcb_image_destroy(img);
     }
-    present_pixmap(w, p, w->map_w, w->map_h, buf, 1, MSG_RELEASE, damage);
+    present_pixmap(w, p, w->map_w, w->map_h, buf, 1, release ? MSG_RELEASE : 0, damage);
+}
+
+void window_frame(struct window *w, int buf, const int32_t *damage)
+{
+    if (!w->map) return;
+    w->last_buf = buf; w->have_last = 1;
+    shm_show(w, buf, 1, damage);
+}
+
+/* The server dropped the window's content (a WM reparented or resized it after the
+ * frame was shown and the app does not draw again): the shm buffer is still mapped,
+ * so the last frame is shown again - without a second MSG_RELEASE to the app. */
+void window_expose(struct window *w)
+{
+    if (!w->map || !w->have_last) return;
+    shm_show(w, w->last_buf, 0, NULL);
 }
