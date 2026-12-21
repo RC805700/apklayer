@@ -488,6 +488,15 @@ public:
               });
     }
 
+    // the import's log in the dialog: the last lines only, or the dialog grows with every line
+    void logWaydroid(const std::string& line) {
+        auto& b = ui_->global<Backend>();
+        std::string text = std::string(b.get_waydroid_output()) + line + "\n";
+        int lines = static_cast<int>(std::count(text.begin(), text.end(), '\n'));
+        while (lines > 5) { text.erase(0, text.find('\n') + 1); lines--; }
+        b.set_waydroid_output(slint::SharedString(text));
+    }
+
     void importWaydroid(const std::string& package) {
         auto& b = ui_->global<Backend>();
         if (b.get_waydroid_running() || package.empty()) return;
@@ -495,7 +504,8 @@ public:
         if (script.empty()) { message("The Waydroid import tool is not installed"); return; }
         std::vector<std::string> argv = {script, "--instance", cli_.instance, package};
         b.set_waydroid_running(true);
-        b.set_waydroid_output(slint::SharedString("Importing " + package + "\n"));
+        b.set_waydroid_output(slint::SharedString(""));
+        logWaydroid("Importing " + package);
         std::string cli = cli_.exe();
         auto weak = slint::ComponentWeakHandle<AppWindow>(ui_);
         std::thread([this, argv = std::move(argv), cli, weak] {
@@ -503,15 +513,14 @@ public:
             int status = manager::runProgramLines(argv, [this, weak](const std::string& line) {
                 slint::invoke_from_event_loop([this, weak, line] {
                     if (!weak.lock()) return;
-                    auto& b = ui_->global<Backend>();
-                    b.set_waydroid_output(slint::SharedString(std::string(b.get_waydroid_output()) + line + "\n"));
+                    logWaydroid(line);
                 });
             });
             slint::invoke_from_event_loop([this, weak, status] {
                 if (!weak.lock()) return;
                 auto& b = ui_->global<Backend>();
                 b.set_waydroid_running(false);
-                if (status != 0) b.set_waydroid_output(slint::SharedString(std::string(b.get_waydroid_output()) + "Import failed (" + std::to_string(status) + ")\n"));
+                if (status != 0) logWaydroid("Import failed (" + std::to_string(status) + ")");
                 b.invoke_refresh();
             });
         }).detach();

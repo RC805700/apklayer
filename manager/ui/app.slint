@@ -247,7 +247,7 @@ export component AppWindow inherits MaterialWindow {
             if Backend.waydroid-apps.length == 0 && !Backend.waydroid-running : MaterialText { text: "No apps found in Waydroid."; style: MaterialTypography.body_medium;
                                                                                               color: MaterialPalette.on_surface_variant; }
             ScrollView {
-                min-height: 320px;  // the dialog sizes to its minimum: the list needs one
+                min-height: 200px;  // the dialog sizes to its minimum: the list needs one
                 VerticalLayout {
                     for app in Backend.waydroid-apps : HorizontalLayout {
                         spacing: MaterialStyleMetrics.spacing_12;
@@ -262,8 +262,11 @@ export component AppWindow inherits MaterialWindow {
                     }
                 }
             }
-            if Backend.waydroid-output != "" : MaterialText { max-width: 420px; wrap: word-wrap; text: Backend.waydroid-output; style: MaterialTypography.body_small;
-                                                              color: MaterialPalette.on_surface_variant; }
+            if Backend.waydroid-output != "" : ScrollView {
+                height: 90px;  // the log's lines wrap: a fixed box, or the dialog grows past the screen
+                MaterialText { max-width: 420px; wrap: word-wrap; text: Backend.waydroid-output; style: MaterialTypography.body_small;
+                               color: MaterialPalette.on_surface_variant; }
+            }
         }
         default-action-clicked => { self.close(); }
     }
