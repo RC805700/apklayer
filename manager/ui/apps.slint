@@ -321,7 +321,6 @@ holder2 := Rectangle {
                     property <int> pad-row: Backend.pad-row;
                     changed pad-row => { if self.pad-row >= 0 { self.page = Math.floor(self.pad-row / max(1, self.per-page)); } }
                 }
-                }
             }
 Overlay {
   x: body.absolute-position.x - holder2.absolute-position.x; y: body.absolute-position.y - holder2.absolute-position.y; width: body.width; height: body.height;
