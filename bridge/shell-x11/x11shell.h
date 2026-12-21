@@ -180,7 +180,7 @@ extern uint8_t dri3_base, present_base, present_opcode;
 extern xcb_atom_t atom_wm_protocols, atom_wm_delete, atom_wm_name, atom_net_wm_name, atom_utf8,
                  atom_net_wm_state, atom_net_wm_state_fullscreen, atom_net_wm_state_max_v,
                  atom_net_wm_state_max_h, atom_net_active, atom_net_frame_extents,
-                 atom_wm_class, atom_net_wm_window_type, atom_net_wm_pid, atom_net_moveresize,
+                 atom_wm_class, atom_net_wm_window_type, atom_net_wm_window_type_dialog, atom_net_wm_pid, atom_net_moveresize,
                  atom_clipboard, atom_primary, atom_targets, atom_string, atom_uri_list;
 
 /* ---- functions shared with ../shell/client.c ---- */

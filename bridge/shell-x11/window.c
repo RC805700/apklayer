@@ -268,6 +268,14 @@ void window_create(struct client *c, int id, int width, int height, const char *
     w->mobile = w->mode == WM_MOBILE;
     w->navbar_pref = c->navbar_pref;
     w->dark = c->dark;
+    /* A window of a package that already has one is a dialog over it (Android's permission
+     * prompt and the like): a tiling WM needs WM_TRANSIENT_FOR and the dialog type, or it
+     * makes it a second tile beside the app. The platform's own dialogs (the installer's
+     * permission prompts) belong to no app window: they go over the focused one. */
+    xcb_window_t parent = 0;
+    for (int i = 0; i < MAX_WINDOWS; i++)
+        if (windows[i].xwin && windows[i].client && !strcmp(windows[i].client->pkg, c->pkg)) { parent = windows[i].xwin; break; }
+    if (!parent && !strcmp(c->pkg, "apklayer.installer") && keyboard_focus) parent = keyboard_focus->xwin;
 
     uint32_t mask = XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK;
     uint32_t values[2] = { screen->black_pixel, XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_FOCUS_CHANGE |
@@ -288,6 +296,10 @@ void window_create(struct client *c, int id, int width, int height, const char *
     uint32_t pid = (uint32_t)c->pid;
     xcb_change_property(xc, XCB_PROP_MODE_REPLACE, w->xwin, atom_net_wm_pid, XCB_ATOM_CARDINAL, 32, 1, &pid);
     xcb_change_property(xc, XCB_PROP_MODE_REPLACE, w->xwin, atom_wm_protocols, XCB_ATOM_ATOM, 32, 1, &atom_wm_delete);
+    if (parent) {
+        xcb_change_property(xc, XCB_PROP_MODE_REPLACE, w->xwin, XCB_ATOM_WM_TRANSIENT_FOR, XCB_ATOM_WINDOW, 32, 1, &parent);
+        xcb_change_property(xc, XCB_PROP_MODE_REPLACE, w->xwin, atom_net_wm_window_type, XCB_ATOM_ATOM, 32, 1, &atom_net_wm_window_type_dialog);
+    }
 
     xcb_size_hints_t hints = { 0 };
     xcb_icccm_set_wm_size_hints(xc, w->xwin, XCB_ATOM_WM_NORMAL_HINTS, &hints);

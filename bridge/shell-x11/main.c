@@ -24,21 +24,21 @@ uint8_t dri3_base, present_base, present_opcode;
 xcb_atom_t atom_wm_protocols, atom_wm_delete, atom_wm_name, atom_net_wm_name, atom_utf8,
            atom_net_wm_state, atom_net_wm_state_fullscreen, atom_net_wm_state_max_v,
            atom_net_wm_state_max_h, atom_net_active, atom_net_frame_extents,
-           atom_wm_class, atom_net_wm_window_type, atom_net_wm_pid, atom_net_moveresize,
+           atom_wm_class, atom_net_wm_window_type, atom_net_wm_window_type_dialog, atom_net_wm_pid, atom_net_moveresize,
            atom_clipboard, atom_primary, atom_targets, atom_string, atom_uri_list;
 
 static const char *atom_names[] = {
     "WM_PROTOCOLS", "WM_DELETE_WINDOW", "WM_NAME", "_NET_WM_NAME", "UTF8_STRING",
     "_NET_WM_STATE", "_NET_WM_STATE_FULLSCREEN", "_NET_WM_STATE_MAXIMIZED_VERT",
     "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_ACTIVE_WINDOW", "_NET_FRAME_EXTENTS",
-    "WM_CLASS", "_NET_WM_WINDOW_TYPE", "_NET_WM_PID", "_NET_WM_MOVERESIZE",
+    "WM_CLASS", "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_DIALOG", "_NET_WM_PID", "_NET_WM_MOVERESIZE",
     "CLIPBOARD", "PRIMARY", "TARGETS", "STRING", "text/uri-list"
 };
 static xcb_atom_t *atom_vars[] = {
     &atom_wm_protocols, &atom_wm_delete, &atom_wm_name, &atom_net_wm_name, &atom_utf8,
     &atom_net_wm_state, &atom_net_wm_state_fullscreen, &atom_net_wm_state_max_v,
     &atom_net_wm_state_max_h, &atom_net_active, &atom_net_frame_extents,
-    &atom_wm_class, &atom_net_wm_window_type, &atom_net_wm_pid, &atom_net_moveresize,
+    &atom_wm_class, &atom_net_wm_window_type, &atom_net_wm_window_type_dialog, &atom_net_wm_pid, &atom_net_moveresize,
     &atom_clipboard, &atom_primary, &atom_targets, &atom_string, &atom_uri_list
 };
 

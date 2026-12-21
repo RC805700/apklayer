@@ -204,6 +204,48 @@ try:
     if not received_fds:
         fail("no navigation bar memfd received")
 
+    # A second window of the same package is a dialog over the first: WM_TRANSIENT_FOR
+    # points at it and the type is DIALOG, so a tiling WM floats it over the app instead
+    # of making it a second tile (Android's permission prompt does this in a real app).
+    send(2, struct.pack("<iii", 2, 200, 150) + b"\0Smoke Dialog")
+    if not wait_for(107):
+        fail("no CONFIGURE for the dialog window")
+    tree = subprocess.run(["xwininfo", "-display", display, "-root", "-tree"],
+                          capture_output=True, text=True).stdout
+    ids = [line.split()[0] for line in tree.splitlines() if "Smoke Dialog" in line]
+    if not ids:
+        fail("the dialog window is not in the window tree")
+    props = subprocess.run(["xprop", "-display", display, "-id", ids[0], "WM_TRANSIENT_FOR", "_NET_WM_WINDOW_TYPE"],
+                           capture_output=True, text=True).stdout
+    if "WM_TRANSIENT_FOR(WINDOW)" not in props:
+        fail("the dialog window has no WM_TRANSIENT_FOR (%s)" % props)
+    if "_NET_WM_WINDOW_TYPE_DIALOG" not in props:
+        fail("the dialog window is not of type DIALOG (%s)" % props)
+
+    # A platform dialog (the installer's permission prompt) is a client of its own package,
+    # shown over the focused app window: it gets that window as its transient parent too.
+    s2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s2.connect(os.path.join(rt, "apklayer/shell.sock"))
+    hello = b"apklayer.installer"
+    s2.sendall(struct.pack("<II", 1, 4 + len(hello)) + struct.pack("<i", os.getpid()) + hello)
+    t = b"Smoke Prompt"
+    s2.sendall(struct.pack("<II", 2, 12 + 1 + len(t)) + struct.pack("<iii", 1, 180, 120) + b"\0" + t)
+    time.sleep(0.3)
+    tree = subprocess.run(["xwininfo", "-display", display, "-root", "-tree"],
+                          capture_output=True, text=True).stdout
+    ids = [line.split()[0] for line in tree.splitlines() if "Smoke Prompt" in line]
+    if not ids:
+        fail("the installer dialog is not in the window tree")
+    props = subprocess.run(["xprop", "-display", display, "-id", ids[0], "WM_TRANSIENT_FOR", "_NET_WM_WINDOW_TYPE"],
+                           capture_output=True, text=True).stdout
+    # the first window is the only one of its kind: the dialog's parent is it
+    tree1 = [line.split()[0] for line in tree.splitlines() if "Smoke Window" in line]
+    if "WM_TRANSIENT_FOR(WINDOW)" not in props or (tree1 and tree1[0] not in props):
+        fail("the installer dialog has no WM_TRANSIENT_FOR to the app window (%s)" % props)
+    if "_NET_WM_WINDOW_TYPE_DIALOG" not in props:
+        fail("the installer dialog is not of type DIALOG (%s)" % props)
+    s2.close()
+
     # The keymap editor's overlay: Ctrl+F8 opens the editor, which maps an override-redirect
     # X window (named apklayer-keymap) over the app window; TEST_OVERLAY writes its PNG;
     # Ctrl+F8 again closes it and the window goes.
