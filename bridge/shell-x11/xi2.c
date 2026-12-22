@@ -51,6 +51,7 @@ void xi2_init(void)
     fprintf(stderr, "[x11-shell] XInput2 ready (opcode %u)\n", xi2_opcode);
 }
 
+/* x, y: the window's logical coordinates (the touch event's physical pixels were converted). */
 static void send_touch(int action, int id, int x, int y)
 {
     struct window *w = NULL;
@@ -65,7 +66,8 @@ static void send_touch(int action, int id, int x, int y)
 static void pen_emit(struct pen *p, int action)
 {
     if (!p->w || !p->dirty) return;
-    int x = p->x, y = p->y;
+    int x, y;
+    window_input_logical(p->w, p->x, p->y, &x, &y);
     window_to_app(p->w, &x, &y);
     int32_t v[13] = { W_ID(p->w), action, window_px(p->w, x), window_px(p->w, y), p->type, p->buttons,
         p->pressure * 10000 / 65535, p->distance * 10000 / 65535,
@@ -156,15 +158,17 @@ void xi2_events(xcb_generic_event_t *ev, uint16_t et)
         int id = (int)e->detail;
         struct window *w = window_for_window(e->event);
         int y = (int)fp1616(e->event_y);
+        int lx = (int)fp1616(e->event_x), ly = y;
+        if (w) window_input_logical(w, (int)fp1616(e->event_x), y, &lx, &ly);
         if (et == XCB_INPUT_TOUCH_BEGIN) {
             if (w) { keyboard_focus = w; pointer_focus = w; }
             if (w && nav_finger == 0 && window_nav_strip(w, y)) { nav_finger = id; nav_touch(w, 1, 1); return; }   /* the display-composed bar takes it */
             for (unsigned i = 0; i < sizeof touches / sizeof *touches; i++)
                 if (!touches[i].id) { touches[i] = (struct touchpt){ id, w }; break; }
-            send_touch(0, id, (int)fp1616(e->event_x), y);
+            send_touch(0, id, lx, ly);
         } else if (et == XCB_INPUT_TOUCH_UPDATE) {
             if (id == nav_finger) return;
-            send_touch(2, id, (int)fp1616(e->event_x), y);
+            send_touch(2, id, lx, ly);
         } else {
             if (id == nav_finger) {
                 nav_finger = 0;

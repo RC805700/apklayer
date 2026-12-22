@@ -2,6 +2,7 @@
  * the shared desktop. Here it enters the X11 backend's own paths (the key translation, the touch and pointer
  * senders, the CONFIGURE logic). Only with APKLAYER_TEST_INPUT=1: otherwise any app could type into another. */
 #include "x11shell.h"
+#include <math.h>
 
 static struct window *find(const char *name)
 {
@@ -10,6 +11,55 @@ static struct window *find(const char *name)
         if (w->client && w->configured && (!strcmp(W_TARGET(w)->pkg, name) || !strcmp(w->title, name))) return w;
     }
     return NULL;
+}
+
+/* TEST_WHEEL: a wheel over w: a=dx, b=dy (+ = right/down, notches), c flags: 1 in 1/120 notches (a hi-res
+ * wheel), 2 a finger's continuous scroll (15 units a notch), 4 Shift held. */
+static int32_t inject_wheel(struct window *w, int dx, int dy, int flags)
+{
+    double nx = flags & 1 ? dx / 120.0 : flags & 2 ? dx / 15.0 : dx;
+    double ny = flags & 1 ? dy / 120.0 : flags & 2 ? dy / 15.0 : dy;
+    int lx = w->cfg_w / 2, ly = w->cfg_h / 2;
+    window_to_app(w, &lx, &ly);
+    int32_t v[6] = { W_ID(w), window_px(w, lx), window_px(w, ly), (int32_t)lround(-ny * 10000), (int32_t)lround(nx * 10000),
+                     flags & 4 ? 1 : 0 };
+    send_msg(W_TARGET(w), MSG_SCROLL, v, 6);
+    return 0;
+}
+
+/* TEST_PEN: "x y pressure tilt_x tilt_y rotation distance buttons tool slider wheel" in content pixels/degrees
+ * (0..1 pressure/distance/slider scale; buttons bit0 stylus, bit1 stylus2; tool 0 pen, 1 eraser), "out" leaves. */
+static struct { struct window *w; int in, down, buttons; int type; } pen;
+static int32_t inject_pen(struct window *w, const char *text)
+{
+    if (!strcmp(text, "out")) {
+        if (!pen.w) return 0;
+        int x = 0, y = 0;
+        send_msg(W_TARGET(pen.w), MSG_TABLET, (int32_t[]){ W_ID(pen.w), 10 /* A_HOVER_EXIT */, x, y, pen.type, pen.buttons, 0, 0, 0, 0, 0, 0, 0 }, 13);
+        memset(&pen, 0, sizeof pen);
+        return 0;
+    }
+    double x, y, pressure, tx = 0, ty = 0, rot = 0, dist = 0, buttons = 0, eraser = 0, slider = 0, wheel = 0;
+    if (sscanf(text, "%lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf", &x, &y, &pressure, &tx, &ty, &rot, &dist, &buttons, &eraser, &slider, &wheel) < 3) return -3;
+    if (pen.w && pen.w != w) return -2;
+    if (!pen.in) {
+        pen.w = w; pen.in = 1; pen.type = eraser ? 4 : 2;
+        int lx = (int)x, ly = (int)y; window_to_app(w, &lx, &ly);
+        send_msg(W_TARGET(w), MSG_TABLET, (int32_t[]){ W_ID(w), 9 /* A_HOVER_ENTER */, window_px(w, lx), window_px(w, ly), pen.type, 0, 0, 0, 0, 0, 0, 0, 0 }, 13);
+    }
+    int action;
+    if (pressure > 0 && !pen.down) { pen.down = 1; action = 0; }
+    else if (pressure <= 0 && pen.down) { pen.down = 0; action = 1; }
+    else action = pen.down ? 2 : 7;
+    int btns = ((int)buttons & 1 ? 32 : 0) | ((int)buttons & 2 ? 64 : 0);
+    if (btns != pen.buttons) pen.buttons = btns;
+    int lx = (int)x, ly = (int)y;
+    window_to_app(w, &lx, &ly);
+    int32_t v[13] = { W_ID(w), action, window_px(w, lx), window_px(w, ly), pen.type, pen.buttons,
+                      (int32_t)lround(pressure * 10000), (int32_t)lround(dist * 10000), (int32_t)lround(tx * 100), (int32_t)lround(ty * 100),
+                      (int32_t)lround(rot * 100), (int32_t)lround(slider * 10000), (int32_t)lround(wheel) };
+    send_msg(W_TARGET(w), MSG_TABLET, v, 13);
+    return 0;
 }
 
 /* v: {kind, a, b, c}; text: the step's text. Result: 0 done, -2 not possible now, -3 refused/malformed. */
@@ -41,6 +91,12 @@ static int32_t inject(struct window *w, const int32_t *v, const char *text)
         send_msg(W_TARGET(w), MSG_TOUCH, (int32_t[]){ W_ID(w), v[1], 0, v[2], v[3] }, 5);
         return 0;
     case TEST_TEXT: return ime_inject(w, text, v[1]);
+    case TEST_WHEEL: return inject_wheel(w, v[1], v[2], v[3]);
+    case TEST_PEN: return inject_pen(w, text);
+    case TEST_SCALE: if (v[1] < 100 || v[1] > 400) return -3; w->pref_scale = v[1]; window_send_configure(w); return 0;
+    case TEST_OUTPUT: return window_test_output(w, v[1]);
+    case TEST_SUSPEND: w->minimized = v[1] ? 1 : 0; window_send_state(w); return 0;
+    case TEST_LAYOUT: return kb_inject_layout(text);
     case TEST_IME: if (v[1] < 0) return -3; w->ime_px = v[1]; window_send_configure(w); return 0;
     case TEST_RESIZE: w->client_w = v[1] > 0 ? v[1] : w->client_w; w->client_h = v[2] > 0 ? v[2] : w->client_h; window_send_configure(w); return 0;
     case TEST_MAXIMIZE:

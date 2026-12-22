@@ -19,6 +19,7 @@ static struct xkb_keymap *xkb_keymap_g, *us_map;
 static struct xkb_state *xkb_state;
 static struct xkb_compose_state *compose;
 static int32_t kb_device = -1;
+static int kb_own_state;   /* injected layout (test input): XKB StateNotify no longer overwrites it */
 static uint8_t kb_base_event;
 static uint16_t last_core_state;   /* fallback without XKB: the modifiers of the last event */
 static xcb_key_symbols_t *symbols;  /* fallback without XKB: core key symbols */
@@ -218,6 +219,25 @@ void kb_init(void)
     xcb_flush(xc);
 }
 
+/* Test input: the keymap the injected keys go through, "layout[,layout2...][:variant[:options]]" (xkb names, as setxkbmap), e.g. "us,ru:,:grp:caps_toggle". */
+int kb_inject_layout(const char *spec)
+{
+    if (!xkb_ctx) xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    char *copy = strdup(spec), *variant = strchr(copy, ':'), *options = NULL;
+    if (variant) { *variant++ = 0; options = strchr(variant, ':'); if (options) *options++ = 0; }
+    struct xkb_rule_names names = { .layout = copy, .variant = variant, .options = options };
+    struct xkb_keymap *km = xkb_ctx ? xkb_keymap_new_from_names(xkb_ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS) : NULL;
+    free(copy);
+    if (!km) return -3;
+    if (xkb_state) xkb_state_unref(xkb_state);
+    if (xkb_keymap_g) xkb_keymap_unref(xkb_keymap_g);
+    xkb_keymap_g = km;
+    xkb_state = xkb_state_new(km);
+    kb_own_state = 1;
+    kb_layout_report(1);
+    return 0;
+}
+
 /* XKB extension events: the keyboard state (modifiers, group/layout) changed, or the
  * keymap did. Returns 1 when the event was XKB's. */
 int kb_event(uint8_t type, xcb_generic_event_t *ev)
@@ -225,7 +245,7 @@ int kb_event(uint8_t type, xcb_generic_event_t *ev)
     if (!kb_base_event) return 0;
     if (type == kb_base_event + XCB_XKB_STATE_NOTIFY) {
         xcb_xkb_state_notify_event_t *e = (void *)ev;
-        if (xkb_state)
+        if (xkb_state && !kb_own_state)
             xkb_state_update_mask(xkb_state, e->baseMods, e->latchedMods, e->lockedMods,
                                   e->baseGroup < 0 ? 0 : (xkb_layout_index_t)e->baseGroup,
                                   e->latchedGroup < 0 ? 0 : (xkb_layout_index_t)e->latchedGroup,

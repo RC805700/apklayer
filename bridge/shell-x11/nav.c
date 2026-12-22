@@ -20,7 +20,7 @@ void nav_update(struct window *w)
         return;
     }
     int lw = w->cfg_w > 0 ? w->cfg_w : w->w, lh = w->nav_h;
-    int scale = output_scale > 0 ? output_scale : 100;
+    int scale = window_scale(w);
     if (lw <= 0 || lh <= 0) return;
     int pw = (lw * scale + 99) / 100, ph = (lh * scale + 99) / 100;
     size_t len = (size_t)pw * ph * 4;
@@ -48,7 +48,7 @@ void nav_update(struct window *w)
 void nav_press(struct window *w, int x, int pressed)
 {
     if (!w || !window_has_navbar(w) || w->nav_hidden) return;
-    int scale = output_scale > 0 ? output_scale : 100;
+    int scale = window_scale(w);
     int lx = x * 100 / scale;
     int hit = lx < w->cfg_w * 3 / 8 ? NAV_BACK : NAV_BAR;
     if (pressed) {

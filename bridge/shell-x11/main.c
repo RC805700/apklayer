@@ -24,21 +24,21 @@ uint8_t dri3_base, present_base, present_opcode, randr_base;
 xcb_atom_t atom_wm_protocols, atom_wm_delete, atom_wm_name, atom_net_wm_name, atom_utf8,
            atom_net_wm_state, atom_net_wm_state_fullscreen, atom_net_wm_state_max_v,
            atom_net_wm_state_max_h, atom_net_wm_state_hidden, atom_wm_state, atom_net_active, atom_net_frame_extents,
-           atom_wm_class, atom_net_wm_window_type, atom_net_wm_window_type_dialog, atom_net_wm_pid, atom_net_moveresize,
+           atom_wm_class, atom_net_wm_window_type, atom_net_wm_window_type_dialog, atom_net_wm_icon, atom_net_wm_pid, atom_net_moveresize,
            atom_clipboard, atom_primary, atom_targets, atom_string, atom_uri_list;
 
 static const char *atom_names[] = {
     "WM_PROTOCOLS", "WM_DELETE_WINDOW", "WM_NAME", "_NET_WM_NAME", "UTF8_STRING",
     "_NET_WM_STATE", "_NET_WM_STATE_FULLSCREEN", "_NET_WM_STATE_MAXIMIZED_VERT",
     "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_HIDDEN", "WM_STATE", "_NET_ACTIVE_WINDOW", "_NET_FRAME_EXTENTS",
-    "WM_CLASS", "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_DIALOG", "_NET_WM_PID", "_NET_WM_MOVERESIZE",
+    "WM_CLASS", "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_DIALOG", "_NET_WM_ICON", "_NET_WM_PID", "_NET_WM_MOVERESIZE",
     "CLIPBOARD", "PRIMARY", "TARGETS", "STRING", "text/uri-list"
 };
 static xcb_atom_t *atom_vars[] = {
     &atom_wm_protocols, &atom_wm_delete, &atom_wm_name, &atom_net_wm_name, &atom_utf8,
     &atom_net_wm_state, &atom_net_wm_state_fullscreen, &atom_net_wm_state_max_v,
     &atom_net_wm_state_max_h, &atom_net_wm_state_hidden, &atom_wm_state, &atom_net_active, &atom_net_frame_extents,
-    &atom_wm_class, &atom_net_wm_window_type, &atom_net_wm_window_type_dialog, &atom_net_wm_pid, &atom_net_moveresize,
+    &atom_wm_class, &atom_net_wm_window_type, &atom_net_wm_window_type_dialog, &atom_net_wm_icon, &atom_net_wm_pid, &atom_net_moveresize,
     &atom_clipboard, &atom_primary, &atom_targets, &atom_string, &atom_uri_list
 };
 
@@ -120,6 +120,7 @@ static void read_refresh(void)
                                     || (refresh && refresh != output_refresh_mhz));
     if (refresh) output_refresh_mhz = refresh;
     output_w = ow; output_h = oh; output_mm_w = omw; output_mm_h = omh;
+    x11_monitors_reload();
     if (changed) {
         if (refresh) display_refresh_changed();   /* the screens changed under the session: tell the apps */
         for (int i = 0; i < MAX_WINDOWS; i++)
@@ -183,6 +184,8 @@ static void window_event(xcb_generic_event_t *ev)
             w->client_w = e->width; w->client_h = e->height;
             w->shown_lw = e->width;
             window_send_configure(w);
+        } else if (w && window_monitor_index(w) != w->out_idx) {
+            window_send_configure(w);   /* moved to another monitor: its output size/density */
         }
         if (w) keymap_overlay_follow(w);   /* the editor's overlay sits over the window's content */
     } else if (type == XCB_EXPOSE) {
@@ -193,6 +196,7 @@ static void window_event(xcb_generic_event_t *ev)
         struct window *w = window_for_window(e->window);
         if (w && e->count == 0) window_expose(w);
     } else if (type == XCB_CLIENT_MESSAGE) {
+        if (dnd_event(ev)) return;
         xcb_client_message_event_t *e = (void *)ev;
         struct window *w = window_for_window(e->window);
         if (debug_input) fprintf(stderr, "[x11-shell] client message on %u: type %u data0 %u (wm_protocols %u wm_delete %u), window %s\n",
@@ -257,8 +261,13 @@ int main(int argc, char **argv)
     read_refresh();
     read_ui_scale();
     if (query_display) {
-        printf("density %d\nmobile 0\noutput %dx%d px %dx%d mm scale %d%%\n",
-               x11_display_density(), output_w, output_h, output_mm_w, output_mm_h, output_scale);
+        int mw = output_mm_w, mh = output_mm_h, ow = output_w, oh = output_h;
+        const char *sim = getenv("APKLAYER_OUTPUT_MM");
+        if (sim && sscanf(sim, "%dx%d", &mw, &mh) != 2) { mw = output_mm_w; mh = output_mm_h; }
+        sim = getenv("APKLAYER_OUTPUT_PX");
+        if (sim && sscanf(sim, "%dx%d", &ow, &oh) != 2) { ow = output_w; oh = output_h; }
+        printf("density %d\nmobile %d\noutput %dx%d px %dx%d mm scale %d%%\n",
+               x11_display_density(), x11_display_mobile(), ow, oh, mw, mh, output_scale);
         return 0;
     }
     if (argc == 2 && !strcmp(argv[1], "--compositor-gpu")) {
@@ -276,6 +285,7 @@ int main(int argc, char **argv)
     xi2_init();
     cursor_init();
     clipboard_init();
+    dnd_init();
     gamepad_init();
     vsync_init();
     int lfd = listen_socket(path);
@@ -344,10 +354,12 @@ int main(int argc, char **argv)
                     read_refresh();
                 } else if ((t & 0x7f) == XCB_PROPERTY_NOTIFY) {
                     clipboard_events(ev);   /* the selection transfer's property on its window */
+                    dnd_event(ev);
                     window_event(ev);       /* Xft.dpi on the root, a window's state (minimized) */
                 } else if ((t & 0x7f) == XCB_SELECTION_NOTIFY || (t & 0x7f) == XCB_SELECTION_CLEAR
                            || (t & 0x7f) == XCB_SELECTION_REQUEST) {
                     clipboard_events(ev);
+                    dnd_event(ev);
                 } else if ((t & 0x7f) == XCB_KEY_PRESS || (t & 0x7f) == XCB_KEY_RELEASE ||
                            (t & 0x7f) == XCB_BUTTON_PRESS || (t & 0x7f) == XCB_BUTTON_RELEASE ||
                            (t & 0x7f) == XCB_MOTION_NOTIFY || (t & 0x7f) == XCB_ENTER_NOTIFY ||

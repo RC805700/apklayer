@@ -148,6 +148,18 @@ static void present_pixmap(struct window *w, xcb_pixmap_t pixmap, int bw, int bh
     }
 }
 
+/* The splash logo of a window that has not presented its first frame (splash_x11.c): shown
+ * when the window is created and again when a WM resize or Expose needs it repainted. */
+void window_show_splash(struct window *w)
+{
+    if (!w || w->framed) return;
+    int cw, ch;
+    window_pixels(w, &cw, &ch);
+    xcb_pixmap_t p = window_splash_pixmap(w, cw, ch);
+    if (!p) return;
+    present_pixmap(w, p, cw, ch, -1, 1, 0, NULL);
+}
+
 /* The render filter's output slot: the pixmap holds the slot's dmabuf and the slot goes
  * back to the pass on completion (sharpen_win_x11.c). */
 void window_present_slot(struct window *w, xcb_pixmap_t pixmap, int bw, int bh, int slot)
@@ -335,6 +347,7 @@ static void shm_show(struct window *w, int buf, int release, const int32_t *dama
 void window_frame(struct window *w, int buf, const int32_t *damage)
 {
     if (!w->map) return;
+    w->framed = 1;
     w->last_buf = buf; w->have_last = 1;
     shm_show(w, buf, 1, damage);
 }
@@ -344,6 +357,7 @@ void window_frame(struct window *w, int buf, const int32_t *damage)
  * so the last frame is shown again - without a second MSG_RELEASE to the app. */
 void window_expose(struct window *w)
 {
+    if (!w->framed) { window_show_splash(w); return; }
     if (!w->map || !w->have_last) return;
     shm_show(w, w->last_buf, 0, NULL);
 }

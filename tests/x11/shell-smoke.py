@@ -239,7 +239,7 @@ try:
     props = subprocess.run(["xprop", "-display", display, "-id", ids[0], "WM_TRANSIENT_FOR", "_NET_WM_WINDOW_TYPE"],
                            capture_output=True, text=True).stdout
     # the first window is the only one of its kind: the dialog's parent is it
-    tree1 = [line.split()[0] for line in tree.splitlines() if "Smoke Window" in line]
+    tree1 = [line.split()[0] for line in tree.splitlines() if '"Smoke Window":' in line]
     if "WM_TRANSIENT_FOR(WINDOW)" not in props or (tree1 and tree1[0] not in props):
         fail("the installer dialog has no WM_TRANSIENT_FOR to the app window (%s)" % props)
     if "_NET_WM_WINDOW_TYPE_DIALOG" not in props:

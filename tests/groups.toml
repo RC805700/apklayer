@@ -967,6 +967,10 @@ apps = ["hello-tone"]
 alone = true
 run = ["python3 -u tests/vm/android-auto-audio.py"]
 
+[x11-native]  # the native X11 shell (bridge/shell-x11), protocol level with private Xvfb servers and fake shell clients: window identity + splash, CONFIGURE/scales/turn, test input, rebuffer, work-area fit, rich clipboard + PRIMARY, XDND drops, minimized state (tests/x11/native.py); skips without Xvfb/xprop/xwininfo
+apps = []
+run = ["python3 -u tests/x11/native.py"]
+
 [x11]  # apklayer on an X11 desktop with no Wayland compositor: private Xvfb + openbox, the nested weston (cli/nested.cpp, docs/X11.md); skips without Xvfb/openbox/xdotool/weston
 apps = ["hello-input", "hello-clip"]
 run = ["python3 -u tests/vm/x11.py"]

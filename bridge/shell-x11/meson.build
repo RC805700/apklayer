@@ -26,9 +26,9 @@ if x11_deps[0].found() and x11_deps[1].found() and x11_deps[2].found() and x11_d
     x11_args += '-DHAVE_XCB_CURSOR'
     x11_deps += xcb_cursor_dep
   endif
-  x11_src = ['main.c', 'window.c', 'present.c', 'input.c', 'keyboard.c', 'xi2.c', 'ime.c', 'ibus.c', 'fcitx.c', 'vsync.c', 'clipboard.c', 'cursor.c', 'nav.c',
-             'keymap_overlay_x11.c', 'testinput.c', 'stubs.c',
-             '../shell/client.c', '../shell/gamepad.c', '../shell/keymap.c', '../shell/keymap_edit.c', '../shell/perf.c',
+  x11_src = ['main.c', 'window.c', 'present.c', 'input.c', 'keyboard.c', 'xi2.c', 'ime.c', 'ibus.c', 'fcitx.c', 'vsync.c', 'clipboard.c', 'clipboard_in.c', 'cursor.c', 'nav.c',
+             'keymap_overlay_x11.c', 'testinput.c', 'stubs.c', 'dnd.c', 'splash_x11.c', 'monitors.c', 'identity.c',
+             '../shell/client.c', '../shell/gamepad.c', '../shell/keymap.c', '../shell/keymap_edit.c', '../shell/perf.c', '../shell/appinfo.c',
              '../shell/navbar_draw.c']
   x11_deps += [dependency('cairo')]
   # The render filter, as bridge/shell builds it: EGL, GBM and GLES for the pass; Vulkan headers for ZeroFG (frame

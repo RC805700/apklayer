@@ -57,6 +57,7 @@ enum { MOUSE_MOTION = 0, MOUSE_BUTTON = 1, MOUSE_CAPTURE_LOST = 2 };
 #define MSG_CLIPBOARD_SET 5
 #define MSG_CLIPBOARD_SET_RICH 60
 #define MSG_CLIPBOARD_RICH 130
+#define MSG_DROP 131
 enum { EV_DOWN = 0, EV_UP = 1, EV_MOVE = 2, EV_HOVER = 3, EV_SECONDARY = 4, EV_KEY = 100 };
 #define KEYMETA_NAVBAR 0x40000000  /* MSG_KEY meta bit: the Back key is a navigation bar press (the host gives a haptic tick) */
 enum { WM_AUTO = 0, WM_DESKTOP = 1, WM_MOBILE = 2 };
@@ -115,7 +116,8 @@ struct window {
     int shown_lw;               /* logical width those w pixels are shown at */
     int client_w, client_h;     /* the window's content size in physical pixels */
     int cfg_w, cfg_h;           /* the logical content size the app was told (CONFIGURE) */
-    int scale;                  /* app scale, percent (100 on X11 unless overridden) */
+    int scale;                  /* app scale, percent (the session scale) */
+    int pref_scale;             /* per-window scale override (preferred scale / test input), 0: the session scale */
     int turn;                   /* always 0: no display rotation on X11 */
     int framed;                 /* a frame was presented */
     int plain_buf;              /* the app buffer on screen as it is (-1: the filter's picture) */
@@ -127,6 +129,8 @@ struct window {
     int mobile;
     int mode;
     int lock, pre_w, pre_h;     /* orientation lock (MSG_WINDOW_SIZE): 0 none, 1 landscape, 2 portrait; the shape before it */
+    int out_idx;                /* the monitor (RandR 1.5) the window was last configured on */
+    int test_out_idx;           /* test input: a forced monitor index, -1: the real one */
     int navbar_pref;
     int fullscreen, maximized;
     int nav_hidden, nav_h, nav_layer;
@@ -138,7 +142,8 @@ struct window {
     int filter, neural, fast, sharpl, framegen, fg_said;
     int proxy_id;
     struct client *proxy;
-    char title[128];
+    char title[128];           /* the protocol title (attach/activate matching) */
+    char package[128];         /* the app's package (identity, icon, splash) */
     xcb_window_t xwin;
     uint32_t present_eid;       /* Present needs its own XID, separate from the window */
     xcb_pixmap_t last_pixmap;
@@ -161,7 +166,18 @@ struct window {
 
 #define W_TARGET(w) ((w)->proxy ? (w)->proxy : (w)->client)
 #define W_ID(w) ((w)->proxy ? (w)->proxy_id : (w)->id)
-static inline int window_px(const struct window *w, int v) { return w->shown_lw > 0 ? (int)((long)v * w->w / w->shown_lw) : v; }
+static inline int window_px(const struct window *w, int v)
+{
+    if (w->turn) { int s = w->scale > 0 ? w->scale : 100; return (int)((long)v * s / 100); }   /* the app's own pixels */
+    return w->shown_lw > 0 ? (int)((long)v * w->w / w->shown_lw) : v;
+}
+/* Physical window coordinates of an input event -> the window's logical coordinates (what window_to_app takes). */
+static inline void window_input_logical(const struct window *w, int x, int y, int *lx, int *ly)
+{
+    int pw = w->client_w > 0 ? w->client_w : w->w, ph = w->client_h > 0 ? w->client_h : w->h;
+    *lx = pw > 0 && w->cfg_w > 0 ? (int)((long)x * w->cfg_w / pw) : x;
+    *ly = ph > 0 && w->cfg_h > 0 ? (int)((long)y * w->cfg_h / ph) : y;
+}
 
 /* ---- globals defined in main.c ---- */
 extern xcb_connection_t *xc;
@@ -183,7 +199,7 @@ extern uint8_t dri3_base, present_base, present_opcode;
 extern xcb_atom_t atom_wm_protocols, atom_wm_delete, atom_wm_name, atom_net_wm_name, atom_utf8,
                  atom_net_wm_state, atom_net_wm_state_fullscreen, atom_net_wm_state_max_v,
                  atom_net_wm_state_max_h, atom_net_wm_state_hidden, atom_wm_state, atom_net_active, atom_net_frame_extents,
-                 atom_wm_class, atom_net_wm_window_type, atom_net_wm_window_type_dialog, atom_net_wm_pid, atom_net_moveresize,
+                 atom_wm_class, atom_net_wm_window_type, atom_net_wm_window_type_dialog, atom_net_wm_icon, atom_net_wm_pid, atom_net_moveresize,
                  atom_clipboard, atom_primary, atom_targets, atom_string, atom_uri_list;
 
 /* ---- functions shared with ../shell/client.c ---- */
@@ -215,6 +231,15 @@ void window_set_fullscreen(struct window *w, int on);
 void window_set_dark(struct window *w, int dark);
 void window_send_configure(struct window *w);
 int x11_display_density(void);
+int x11_display_mobile(void);
+void x11_monitors_reload(void);
+int window_monitor_index(const struct window *w);
+int window_test_output(struct window *w, int index);
+int window_output_dims(const struct window *w, int *ow, int *oh, int *omw, int *omh);
+int window_dpi(const struct window *w);
+int x11_density_dims(int ow, int oh, int mw, int mh, int scale);
+xcb_pixmap_t window_splash_pixmap(struct window *w, int width, int height);
+void window_show_splash(struct window *w);
 void window_app_size(const struct window *w, int *aw, int *ah);   /* logical content size */
 void window_output_px(const struct window *w, int lw, int lh, int *ow, int *oh);  /* logical -> physical */
 
@@ -298,6 +323,7 @@ void kb_key_event(struct window *w, xcb_key_press_event_t *e, int down);
 void kb_inject_key(struct window *w, uint32_t evdev, int down);
 void kb_layout_report(int force);
 int32_t x11_keysym_to_android(uint32_t sym, int32_t *uni);
+int kb_inject_layout(const char *spec);
 extern int inject_meta;   /* test input: Android meta bits held for one key */
 void xi2_init(void);
 void xi2_events(xcb_generic_event_t *ev, uint16_t et);
@@ -325,6 +351,24 @@ void vsync_due(void);
 void vsync_complete(uint32_t serial, uint64_t ust);
 
 void clipboard_init(void);
+void clipin_init(void);
+void clipin_reset(void);
+void clipin_start(struct client *c);
+void clipin_deliver(struct client *c, const void *text, size_t tl, const void *html, size_t hl, const void *img, size_t il,
+                    const char *mime, const char *uris, size_t ul);
+void clipin_client_drop(struct client *c);
+void clipin_event(xcb_generic_event_t *ev);
+void clipin_send_drop(struct client *c, int kind, int id, int x, int y, const void *data, size_t len, const char *mime);
+enum { K_TEXT = 0, K_HTML = 1, K_IMAGE = 2, K_URIS = 3, K_N = 4 };
+void dnd_init(void);
+int dnd_event(xcb_generic_event_t *ev);
+void dnd_init_window(xcb_window_t xwin);
+struct window *window_dialog_owner(const struct client *c);
+void window_set_wm_icon(xcb_window_t xwin, const char *package);
+void clip_send_text(struct client *c, const char *text, size_t len);
+const char *clip_dir(void);
+int clip_new_file(const char *ext, char *path, size_t size);
+void clip_write_file(const char *ext, const void *data, size_t len, char *path, size_t size);
 void clipboard_set(struct client *c, const char *text, size_t len);
 void clipboard_set_rich(struct client *c, const uint8_t *p, size_t len);
 void clipboard_client_drop(struct client *c);
@@ -356,6 +400,7 @@ void fcitx_enable(struct window *w, int enable);
 void fcitx_surrounding(struct window *w, int cursor, int anchor, const char *text, size_t len);
 int fcitx_key(struct window *w, uint32_t keycode, uint16_t state, uint32_t keysym);
 int32_t x11_keysym_to_android(uint32_t sym, int32_t *uni);
+int kb_inject_layout(const char *spec);
 int ime_pollfds(struct pollfd *p);
 void ime_dispatch(struct pollfd *p);
 void text_input_send(struct window *w, int before, int after, const char *commit, const char *preedit);

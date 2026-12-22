@@ -1,0 +1,427 @@
+#!/usr/bin/env python3
+"""Native X11 shell test (bridge/shell-x11), protocol level: no apklayer runtime or app JVM.
+Private Xvfb servers and fake shell clients (the X11 shell's socket protocol).
+
+Covers: window identity (app label title, WM_CLASS, _NET_WM_ICON) and the splash shown before the
+first frame; CONFIGURE (logical size, scale, density, per-window scale, monitor output); orientation
+lock (desktop resize, mobile style turn with MSG_CONFIGURE turn and input rotation); rebuffer in
+place; initial size fitted to the work area; TEST_LAYOUT/WHEEL/PEN/SCALE/OUTPUT/SUSPEND; rich
+clipboard (HTML, image, copied files) and PRIMARY fallback; XDND drops; minimized state.
+
+Usage: tests/x11/native.py [path-to-apklayer-shell-x11]
+Needs Xvfb, xprop, xwininfo; the clipboard/XDND/WM_STATE helpers need cc and pkg-config (xcb).
+"""
+import os, shutil, socket, struct, subprocess, sys, tempfile, time, zlib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+BIN = sys.argv[1] if len(sys.argv) > 1 else next((str(p) for p in (
+    ROOT / "inst/lib/apklayer/bridge/shell/apklayer-shell-x11", ROOT / "b/bridge/shell-x11/apklayer-shell-x11") if p.exists()), "")
+if not BIN or not os.access(BIN, os.X_OK):
+    sys.exit("SKIP no apklayer-shell-x11 binary (build b/ or inst/ first, or pass its path)")
+MISSING = [t for t in ("Xvfb", "xprop", "xwininfo") if not shutil.which(t)]
+if MISSING:
+    sys.exit("SKIP needs " + " ".join(MISSING))
+
+TMP = tempfile.mkdtemp(prefix="apklayer-x11-native-")
+
+
+def helper(name):
+    """Compile tests/x11/<name>.c (xcb) into TMP; None when cc/pkg-config are unavailable."""
+    if not (shutil.which("cc") and shutil.which("pkg-config")):
+        return None
+    flags = subprocess.run(["pkg-config", "--cflags", "--libs", "xcb"], capture_output=True, text=True)
+    if flags.returncode != 0:
+        return None
+    out = os.path.join(TMP, name)
+    r = subprocess.run(["cc", "-o", out, str(ROOT / "tests/x11" / (name + ".c"))] + flags.stdout.split(), capture_output=True, text=True)
+    return out if r.returncode == 0 else None
+
+
+def free_display(start=120):
+    for n in range(start, start + 80):
+        if not os.path.exists("/tmp/.X11-unix/X%d" % n) and not os.path.exists("/tmp/.X%d-lock" % n):
+            return ":%d" % n
+    raise RuntimeError("no free X display number")
+
+
+def wait_path(p, secs=5):
+    end = time.time() + secs
+    while time.time() < end:
+        if os.path.exists(p):
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def write_png(path, w, h, rgb):
+    """A solid-colour RGB PNG (no external tools)."""
+    raw = b"".join(b"\0" + bytes(rgb) * w for _ in range(h))
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+class Shell:
+    def __init__(self, display, size="1280x800", env_extra=None, data_home=None, pre_shell=None):
+        self.display = display
+        self.tmp = tempfile.mkdtemp(prefix="x11n-")
+        self.rt = os.path.join(self.tmp, "rt")
+        os.makedirs(os.path.join(self.rt, "apklayer"))
+        self.env = dict(os.environ, DISPLAY=display, XDG_RUNTIME_DIR=self.rt, APKLAYER_TEST_INPUT="1", APKLAYER_DEBUG_INPUT="1",
+                        XDG_CONFIG_HOME=os.path.join(self.tmp, "config"))
+        if data_home:
+            self.env["XDG_DATA_HOME"] = data_home
+        if env_extra:
+            self.env.update(env_extra)
+        self.xvfb = subprocess.Popen(["Xvfb", display, "-screen", "0", size + "x24", "-nolisten", "tcp", "-noreset"],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=self.env)
+        assert wait_path("/tmp/.X11-unix/X" + display.lstrip(":")), "Xvfb did not start on " + display
+        time.sleep(0.15)
+        if pre_shell: pre_shell(self.env)
+        self.log = open(os.path.join(self.tmp, "shell.log"), "w")
+        self.proc = subprocess.Popen([BIN], env=self.env, stdout=subprocess.DEVNULL, stderr=self.log)
+        assert wait_path(os.path.join(self.rt, "apklayer/shell.sock")), "shell did not listen"
+    def client(self, pkg):
+        return Cli(self.rt, pkg)
+    def tree(self):
+        return subprocess.run(["xwininfo", "-display", self.display, "-root", "-tree"], capture_output=True, text=True).stdout
+    def xprop(self, xid, *names):
+        return subprocess.run(["xprop", "-display", self.display, "-id", xid] + list(names), capture_output=True, text=True).stdout
+    def stop(self):
+        self.proc.terminate(); self.xvfb.terminate()
+        try: self.proc.wait(timeout=3)
+        except Exception: self.proc.kill()
+        try: self.xvfb.wait(timeout=3)
+        except Exception: self.xvfb.kill()
+        self.log.close()
+
+
+class Cli:
+    def __init__(self, rt, pkg):
+        self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.s.connect(os.path.join(rt, "apklayer/shell.sock"))
+        self.s.settimeout(0.1)
+        self.buf = b""
+        self.seen = []
+        self.send(1, struct.pack("<i", os.getpid()) + pkg.encode())
+    def close(self):
+        self.s.close()
+    def send(self, t, d=b""):
+        self.s.sendall(struct.pack("<II", t, len(d)) + d)
+    def pump(self, secs=0.05):
+        end = time.time() + secs
+        while time.time() < end:
+            try:
+                while len(self.buf) < 8:
+                    c = self.s.recv(65536)
+                    if not c: return
+                    self.buf += c
+                t, n = struct.unpack("<II", self.buf[:8])
+                while len(self.buf) < 8 + n: self.buf += self.s.recv(65536)
+                self.seen.append((t, self.buf[8:8+n])); self.buf = self.buf[8+n:]
+            except socket.timeout:
+                pass
+    def wait(self, want, secs=3, pred=None):
+        end = time.time() + secs
+        while time.time() < end:
+            for i, (t, d) in enumerate(self.seen):
+                if t == want and (pred is None or pred(d)):
+                    return self.seen.pop(i)
+            self.pump(0.05)
+        return None
+    def clear(self):
+        self.pump(0.05); self.seen.clear()
+    def test_input(self, kind, a=0, b=0, c=0, text=b"", window=b"t.app"):
+        before = len(self.seen)
+        self.send(11, struct.pack("<4i", kind, a, b, c) + window + b"\0" + text)
+        end = time.time() + 3
+        rc = None
+        while time.time() < end:
+            for i, (t, d) in enumerate(self.seen):
+                if t == 115:
+                    rc = struct.unpack("<i", d[:4])[0]; self.seen.pop(i); break
+            if rc is not None: break
+            self.pump(0.05)
+        return rc, self.seen[before:]
+
+
+def cfg10(m): return struct.unpack("<10i", m[1][:40])
+def cfg11(m): return struct.unpack("<11i", m[1][:44])
+
+
+def test_identity_splash():
+    data = tempfile.mkdtemp(prefix="x11data-")
+    appdir = os.path.join(data, "apklayer/apps/com.example.splash")
+    os.makedirs(appdir)
+    open(os.path.join(appdir, "info.properties"), "w").write("label=Test Splash\n")
+    write_png(os.path.join(appdir, "icon.png"), 64, 64, (200, 50, 30))
+    sh = Shell(free_display(), data_home=data)
+    try:
+        raw = "apklayer:999:default:com.example.splash"
+        c1 = sh.client(raw)
+        c1.send(15, struct.pack("<iii", 1, 1, 0))   # desktop style
+        c1.send(2, struct.pack("<iii", 1, 400, 300) + (b"\0" + raw.encode()))
+        assert c1.wait(107), "CONFIGURE on creation"
+        c1.pump(0.25)
+        lines = [l for l in sh.tree().splitlines() if '"Test Splash":' in l]
+        assert lines, "the window title is the app label (Test Splash):\n" + sh.tree()
+        xid = lines[0].split()[0]
+        info = subprocess.run(["xwininfo", "-display", sh.display, "-id", xid], capture_output=True, text=True).stdout
+        assert "IsViewable" in info, "the window is mapped at creation (splash):\n" + info
+        props = sh.xprop(xid, "_NET_WM_NAME", "WM_NAME", "WM_CLASS", "_NET_WM_ICON")
+        assert '"Test Splash"' in props, props
+        assert '"com.example.splash", "com.example.splash"' in props, "WM_CLASS is the package (StartupWMClass):\n" + props
+        assert "_NET_WM_ICON(CARDINAL)" in props and "Icon (64 x 64)" in props, "the app icon as _NET_WM_ICON:\n" + props
+        if shutil.which("import") and shutil.which("identify"):
+            cap = os.path.join(sh.tmp, "splash.png")
+            subprocess.run(["import", "-display", sh.display, "-window", xid, cap], check=True)
+            mean = float(subprocess.run(["identify", "-format", "%[fx:mean]", cap], capture_output=True, text=True).stdout)
+            assert mean > 0.05, "the splash is drawn, not black (mean %.3f)" % mean
+        print("  identity + splash OK")
+    finally:
+        sh.stop()
+        shutil.rmtree(data, ignore_errors=True)
+
+
+def test_tools_and_geometry():
+    sh = Shell(free_display())
+    try:
+        c = sh.client("t.app")
+        c.send(15, struct.pack("<iii", 1, 1, 0))
+        c.send(2, struct.pack("<iii", 1, 320, 240) + b"\0ToolsWin")
+        assert cfg10(c.wait(107))[1:3] == (320, 240)
+        # TEST_WHEEL: dx=1 dy=-2 (flags 0) -> +vscroll 20000 (up), hscroll 10000, at the window centre
+        rc, msgs = c.test_input(12, 1, -2, 0)
+        sc = [struct.unpack("<6i", d[:24]) for t, d in msgs if t == 106]
+        assert rc == 0 and sc and sc[0][1:5] == (160, 120, 20000, 10000), sc
+        rc, msgs = c.test_input(12, 0, 1, 4)   # Shift held
+        sc = [struct.unpack("<6i", d[:24]) for t, d in msgs if t == 106]
+        assert sc and sc[0][3] == -10000 and sc[0][5] == 1, sc
+        # TEST_PEN: hover enter, touch down, hover exit
+        rc, msgs = c.test_input(13, text=b"10 20 0.5 1 2 30 0.25 1 0 0 0")
+        tab = [struct.unpack("<13i", d[:52]) for t, d in msgs if t == 117]
+        assert rc == 0 and [x[1] for x in tab] == [9, 0], tab
+        assert tab[-1][2:12] == (10, 20, 2, 32, 5000, 2500, 100, 200, 3000, 0), tab
+        rc, msgs = c.test_input(13, text=b"10 20 0 0 0 0 0 0 0 0 0")
+        assert [struct.unpack("<13i", d[:52])[1] for t, d in msgs if t == 117] == [1]
+        rc, msgs = c.test_input(13, text=b"out")
+        assert [struct.unpack("<13i", d[:52])[1] for t, d in msgs if t == 117] == [10]
+        # TEST_SCALE 200: logical size halves, density and nav bar follow
+        rc, msgs = c.test_input(6, 200)
+        cf = [cfg10((t, d)) for t, d in msgs if t == 107 and len(d) >= 40 and struct.unpack("<10i", d[:40])[3] == 200]
+        assert rc == 0 and cf and cf[0][1:9] == (160, 120, 200, 320, 96, 0, 1280, 800), cf
+        rc, msgs = c.test_input(6, 100)
+        assert rc == 0 and any(cfg10((t, d))[3] == 100 and cfg10((t, d))[1:3] == (320, 240) for t, d in msgs if t == 107 and len(d) >= 40)
+        rc, _ = c.test_input(6, 500); assert rc == -3
+        # TEST_OUTPUT
+        rc, _ = c.test_input(10, 0); assert rc == 0
+        rc, _ = c.test_input(10, 5); assert rc == -2
+        rc, _ = c.test_input(10, -1); assert rc == 0
+        # TEST_SUSPEND: STATE bit 1 (minimized)
+        rc, msgs = c.test_input(14, 1)
+        st = [struct.unpack("<2i", d[:8]) for t, d in msgs if t == 108]
+        assert st and st[-1][1] & 2, st
+        rc, msgs = c.test_input(14, 0)
+        st = [struct.unpack("<2i", d[:8]) for t, d in msgs if t == 108]
+        assert st and not (st[-1][1] & 2), st
+        # TEST_LAYOUT: inject us,ru; Alt+Shift toggles to ru; the key is Cyrillic with the US keycode
+        c.test_input(0, 0, 0, 0)   # focus
+        rc, _ = c.test_input(11, text=b"us,ru:,:grp:alt_shift_toggle")
+        assert rc == 0
+        c.test_input(1, 56, 1, 0); c.test_input(1, 42, 1, 0)
+        c.test_input(1, 42, 0, 0); c.test_input(1, 56, 0, 0)
+        rc, msgs = c.test_input(1, 30, 1, 0)
+        keys = [struct.unpack("<5i", d[:20]) for t, d in msgs if t == 105 and struct.unpack("<5i", d[:20])[1] == 0]
+        lays = [d[4:] for t, d in c.seen if t == 118]
+        assert any(k[2] == 29 and k[3] == 1092 for k in keys), keys
+        assert b"ru" in lays, lays
+        c.test_input(11, text=b"us")
+        print("  test input (wheel, pen, scale, output, suspend, layout) OK")
+
+        # rebuffer in place: same id again keeps the X window
+        cr = sh.client("r.app")
+        cr.send(15, struct.pack("<iii", 1, 1, 0))
+        pa = os.path.join(sh.tmp, "a.shm"); pb = os.path.join(sh.tmp, "b.shm")
+        for p, w, h in ((pa, 160, 120), (pb, 200, 150)):
+            with open(p, "wb") as f:
+                f.truncate(w * h * 4 * 2); f.seek(0); f.write(struct.pack("<I", 0x00FF00FF) * (w * h))
+        cr.send(2, struct.pack("<iii", 1, 160, 120) + (pa + "\0RebufWin").encode())
+        assert cfg10(cr.wait(107))[1:3] == (160, 120)
+        cr.send(3, struct.pack("<6i", 1, 0, 0, 0, 160, 120)); cr.pump(0.3)
+        xid1 = [l.split()[0] for l in sh.tree().splitlines() if '"RebufWin":' in l][0]
+        cr.send(2, struct.pack("<iii", 1, 200, 150) + (pb + "\0RebufWin").encode())
+        cf = None; end = time.time() + 3
+        while time.time() < end:
+            m = cr.wait(107, 0.5)
+            if m and cfg10(m)[1:3] == (200, 150): cf = cfg10(m); break
+        assert cf, "rebuffered configure 200x150"
+        xid2 = [l.split()[0] for l in sh.tree().splitlines() if '"RebufWin":' in l][0]
+        assert xid1 == xid2, "same X window after WINDOW_CREATE with the same id"
+        cr.send(3, struct.pack("<6i", 1, 0, 0, 0, 200, 150))
+        assert cr.wait(104, 2), "shm frame released"
+        # initial floating size fitted to 85% of the work area (1280x800): 366x652
+        cfit = sh.client("f.app")
+        cfit.send(15, struct.pack("<iii", 1, 1, 0))
+        cfit.send(2, struct.pack("<iii", 1, 720, 1280) + b"\0FitWin")
+        v = cfg10(cfit.wait(107))
+        assert v[1:3] == (366, 652), v
+        print("  rebuffer in place + initial fit OK")
+    finally:
+        sh.stop()
+
+
+def test_mobile_turn():
+    sh = Shell(free_display(), size="720x1280", env_extra={"APKLAYER_OUTPUT_MM": "68x120", "APKLAYER_OUTPUT_PX": "720x1280"})
+    try:
+        raw = "apklayer:111:default:com.example.mobile"
+        owner = sh.client(raw)
+        owner.send(15, struct.pack("<iii", 1, 0, 0))   # WM_AUTO on a handheld -> mobile
+        owner.send(2, struct.pack("<iii", 1, 720, 1280) + (b"\0" + raw.encode()))
+        v = cfg10(owner.wait(107))
+        assert v[6] == 1 and v[4] == 280 and v[5] == 84, v
+        proxy = sh.client("com.example.mobile")
+        proxy.send(9, struct.pack("<i", 1) + raw.encode())
+        assert proxy.wait(107), "proxy configure"
+        owner.clear(); proxy.clear()
+        proxy.send(10, struct.pack("<iii", 1, 1280, 720))   # paint in landscape on the portrait window
+        pv = ov = None
+        end = time.time() + 3
+        while time.time() < end and (pv is None or ov is None):
+            if pv is None:
+                m = proxy.wait(107, 0.3)
+                if m: pv = cfg10(m)
+            if ov is None:
+                m = owner.wait(107, 0.3)
+                if m and len(m[1]) >= 44: ov = cfg11(m)
+        assert pv and pv[1:6] == (1196, 720, 100, 280, 0), pv
+        assert ov and ov[1:3] == (720, 1280) and ov[10] == 90, ov
+        rc, msgs = proxy.test_input(2, 10, 20, 1, window=b"com.example.mobile")
+        inp = [struct.unpack("<4i", d[:16]) for t, d in msgs if t == 101]
+        assert inp and inp[0][1:] == (0, 20, 710), inp   # window (10,20) -> app (20, 720-10)
+        proxy.send(10, struct.pack("<iii", 1, 0, 0))
+        pv = ov = None
+        end = time.time() + 3
+        while time.time() < end and (pv is None or ov is None):
+            if pv is None:
+                m = proxy.wait(107, 0.3)
+                if m: pv = cfg10(m)
+            if ov is None:
+                m = owner.wait(107, 0.3)
+                if m and len(m[1]) >= 44: ov = cfg11(m)
+        assert pv and pv[1:6] == (720, 1280, 100, 280, 84), pv
+        assert ov and ov[10] == 0, ov
+        print("  mobile auto style + orientation turn OK")
+    finally:
+        sh.stop()
+
+
+def test_monitors():
+    if not shutil.which("xrandr"):
+        print("  (monitor test skipped: no xrandr)")
+        return
+    def setup(env):
+        for args in (["--setmonitor", "M1", "640/80x800/100+0+0", "none"], ["--setmonitor", "M2", "960/80x800/100+640+0", "none"]):
+            subprocess.run(["xrandr", "-display", env["DISPLAY"]] + args, env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    sh = Shell(free_display(), size="1600x800", pre_shell=setup)
+    try:
+        c = sh.client("m.app")
+        c.send(15, struct.pack("<iii", 1, 1, 0))
+        c.send(2, struct.pack("<iii", 1, 200, 200) + b"\0MonWin")
+        v = cfg10(c.wait(107))
+        assert v[7:9] == (640, 800) and v[4] == 200, ("the window is on the first monitor (640x800, 5in panel ~200 dpi)", v)
+        rc, msgs = c.test_input(10, 1, window=b"m.app")
+        cf = [cfg10((t, d)) for t, d in msgs if t == 107 and len(d) >= 40]
+        assert rc == 0 and cf and cf[-1][7:9] == (960, 800) and cf[-1][4] == 240 and cf[-1][5] == 72, ("TEST_OUTPUT 1: second monitor 960x800, 248 dpi -> bucket 240", rc, cf)
+        print("  per-monitor output size and density OK")
+    finally:
+        sh.stop()
+
+
+def test_clipboard_dnd_state():
+    selowner, dndsource, winstate = helper("selowner"), helper("dndsource"), helper("winstate")
+    if not (selowner and dndsource and winstate):
+        print("  (clipboard/XDND/WM_STATE helpers skipped: no cc/pkg-config xcb)")
+        return
+    sh = Shell(free_display())
+    try:
+        c = sh.client("clip.app")
+        c.send(15, struct.pack("<iii", 1, 1, 0))
+        shm = os.path.join(sh.tmp, "w.shm")
+        with open(shm, "wb") as f: f.truncate(320 * 240 * 4 * 2)
+        c.send(2, struct.pack("<iii", 1, 320, 240) + (shm + "\0ClipWin").encode())
+        c.send(3, struct.pack("<6i", 1, 0, 0, 0, 320, 240))
+        assert c.wait(107, 3); c.pump(0.3)
+        xid = [l.split()[0] for l in sh.tree().splitlines() if '"ClipWin":' in l][0]
+        note = os.path.join(sh.tmp, "note.txt"); open(note, "w").write("attachment contents")
+        focus = lambda: (c.test_input(0, 0, 0, 0, window=b"clip.app"), c.wait(115, 2))
+        unfocus = lambda: (c.test_input(0, 1, 0, 0, window=b"clip.app"), c.wait(115, 2))
+        # rich CLIPBOARD
+        owner = subprocess.Popen([selowner, sh.display, "rich", note], env=sh.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(0.3)
+        c.clear(); focus()
+        m = c.wait(130, 4); assert m, "no MSG_CLIPBOARD_RICH"
+        d = m[1]; tl = struct.unpack("<I", d[:4])[0]; text = d[4:4+tl]
+        htmlp, mime, imgp, txtp, fdir = (d[4+tl:].split(b"\0") + [b""]*5)[:5]
+        assert text == b"hello rich", text
+        assert open(htmlp.decode()).read() == "<b>hi</b>"
+        assert mime == b"image/png" and open(imgp.decode(), "rb").read().startswith(b"\x89PNG")
+        assert open(os.path.join(fdir.decode(), "note.txt")).read() == "attachment contents"
+        owner.terminate(); owner.wait(); time.sleep(0.2); unfocus(); c.clear()
+        # PRIMARY fallback when there is no CLIPBOARD owner
+        owner = subprocess.Popen([selowner, sh.display, "primary-text"], env=sh.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(0.3); focus()
+        m = c.wait(109, 4); assert m and m[1] == b"hello rich", m
+        owner.terminate(); owner.wait(); time.sleep(0.2); unfocus(); c.clear()
+        # plain text CLIPBOARD
+        owner = subprocess.Popen([selowner, sh.display, "text"], env=sh.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(0.3); focus()
+        m = c.wait(109, 4); assert m and m[1] == b"hello rich", m
+        owner.terminate(); owner.wait()
+        print("  rich clipboard + PRIMARY fallback OK")
+        # XDND drops: copied files, text, image
+        aware = sh.xprop(xid, "XdndAware")
+        assert "XdndAware" in aware, aware
+        c.clear()
+        r = subprocess.run([dndsource, sh.display, xid, "uri", note], env=sh.env, capture_output=True)
+        m = c.wait(131, 4); assert r.returncode == 0 and m, "no MSG_DROP for uri-list"
+        d = m[1]; wid, x, y = struct.unpack("<3i", d[:12]); tl = struct.unpack("<I", d[12:16])[0]
+        _, _, _, _, fdir = (d[16+tl:].split(b"\0") + [b""]*5)[:5]
+        assert fdir and open(os.path.join(fdir.decode(), "dropnote.txt" if False else "note.txt")).read() == "attachment contents"
+        r = subprocess.run([dndsource, sh.display, xid, "text", "dragged text"], env=sh.env, capture_output=True)
+        m = c.wait(131, 4); assert m, "no MSG_DROP for text"
+        tl = struct.unpack("<I", m[1][12:16])[0]; assert m[1][16:16+tl] == b"dragged text"
+        r = subprocess.run([dndsource, sh.display, xid, "image"], env=sh.env, capture_output=True)
+        m = c.wait(131, 4); assert m, "no MSG_DROP for image"
+        tl = struct.unpack("<I", m[1][12:16])[0]; rest = m[1][16+tl:].split(b"\0")
+        assert rest[1] == b"image/png" and open(rest[2].decode(), "rb").read().startswith(b"\x89PNG")
+        print("  XDND drops (files, text, image) OK")
+        # minimized state via WM_STATE IconicState -> MSG_STATE bit 1
+        c.clear()
+        subprocess.run([winstate, sh.display, xid, "3"], check=True)
+        m = c.wait(108, 3); flags = struct.unpack("<2i", m[1][:8])[1] if m else None
+        assert flags is not None and flags & 2, flags
+        subprocess.run([winstate, sh.display, xid, "1"], check=True)
+        m = c.wait(108, 3); flags = struct.unpack("<2i", m[1][:8])[1] if m else None
+        assert flags is not None and not (flags & 2), flags
+        print("  minimized state (WM_STATE) OK")
+    finally:
+        sh.stop()
+
+
+def main():
+    print("x11 native shell tests:", BIN)
+    test_identity_splash()
+    test_tools_and_geometry()
+    test_mobile_turn()
+    test_monitors()
+    test_clipboard_dnd_state()
+    print("OK: x11 native shell (identity/splash, configure/scale/turn, test input, rebuffer, fit, rich clipboard, XDND, state)")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    finally:
+        shutil.rmtree(TMP, ignore_errors=True)
