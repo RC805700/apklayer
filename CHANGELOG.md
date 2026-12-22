@@ -1,3 +1,6 @@
+## 2026-12-22: Waydroid import: Android user 0's data from data/data
+- `tools/import-waydroid.sh` takes user 0's credential-encrypted data from `data/data/<pkg>` (the host's `/data/data`; Waydroid's `/data/user/0` is only the container's mount point and is an empty directory on the host) and falls back to `data/user/0/<pkg>`, then other users only when user 0 has none; `--list`/`has_data` count it. Before, apps installed for user 0 only in `data/data` were imported APK-only (Quillpad's 49 notes in `notes_database` + `-wal` were skipped; it started with fresh empty data while only the `user_de` cache dir was copied) and apps present in a secondary user (user/10) got that user's data instead. Checked: `--data-only io.github.quillpad` copies `data/data/io.github.quillpad` and Quillpad lists the Waydroid notes.
+
 ## 2026-12-22: apklayer run: a package name that is also a local directory
 - `apklayer run <package>` installs its argument first only when it is a regular file (an APK/archive); a directory with the package's name in the working directory (e.g. `~/io.github.quillpad`, an old app data dir) is no longer taken for an APK (`apklayer: not an installable package: io.github.quillpad` when launched from the manager or a desktop entry with cwd `$HOME`). Checked: `cd ~ && apklayer run io.github.quillpad` opens the app.
 

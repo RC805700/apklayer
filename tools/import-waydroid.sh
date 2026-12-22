@@ -14,7 +14,10 @@
 # Waydroid's Android data is a plain tree on the host: apps in
 # ~/.local/share/waydroid/data/app, their private data in data/user/<n>/<pkg>
 # (credential-encrypted, as /data/data) and data/user_de/<n>/<pkg> (device-encrypted),
-# shared storage in data/media/0. apklayer maps the same paths: an instance's
+# shared storage in data/media/0. Android user 0's credential-encrypted data is
+# data/data/<pkg> on the host (/data/user/0 is only its mount point in the container,
+# often an empty directory on the host); data/user/0/<pkg> is used when present.
+# apklayer maps the same paths: an instance's
 # app-data/<pkg>/app is /data/data, app-data/<pkg>/device is /data/user_de/0 and
 # storage/emulated/0 is /sdcard (bridge/native/paths.c).
 #
@@ -72,7 +75,14 @@ all_pkgs() {
     done | sort -u
 }
 has_data() {
-    for d in "$WD"/user/*/"$1" "$WD"/user_de/*/"$1"; do [ -d "$d" ] && return 0; done
+    for d in "$WD/data/$1" "$WD"/user/*/"$1" "$WD"/user_de/*/"$1"; do [ -d "$d" ] && return 0; done
+    return 1
+}
+# User 0's credential-encrypted data: data/data is the host's /data/data (the real user 0 directory; /data/user/0 is a mount
+# point in the container and often empty on the host). Some images keep it under user/0 instead; other users (user/10, ...) are
+# only taken when user 0 has no data at all.
+user0_data() {
+    for d in "$WD/data/$1" "$WD/user/0/$1"; do [ -d "$d" ] && { printf '%s\n' "$d"; return 0; }; done
     return 1
 }
 if [ "$LIST" = 1 ]; then
@@ -142,10 +152,25 @@ for pkg in $PKGS; do
         fi
     fi
     if [ "$MODE" != apk ]; then
-        for d in "$WD"/user/*/"$pkg"; do [ -d "$d" ] && import_data "$d" "$ROOT/app-data/$pkg/app" "data (Android user ${d#*/user/}):"; done
-        src_de=
-        for d in "$WD"/user_de/*/"$pkg"; do [ -d "$d" ] && src_de=$d; done
-        [ -n "$src_de" ] && import_data "$src_de" "$ROOT/app-data/$pkg/device" "device data (Android user ${src_de#*/user_de/}):"
+        src=$(user0_data "$pkg")
+        if [ -n "$src" ]; then
+            import_data "$src" "$ROOT/app-data/$pkg/app" "data (Android user 0):"
+        else
+            for d in "$WD"/user/*/"$pkg"; do
+                if [ -d "$d" ]; then
+                    u=${d#*/user/}; u=${u%%/*}
+                    import_data "$d" "$ROOT/app-data/$pkg/app" "data (Android user $u):"
+                fi
+            done
+        fi
+        src_de= u=
+        for d in "$WD"/user_de/0/"$pkg" "$WD"/user_de/*/"$pkg"; do
+            if [ -d "$d" ]; then
+                src_de=$d; u=${d#*/user_de/}; u=${u%%/*}
+                break
+            fi
+        done
+        [ -n "$src_de" ] && import_data "$src_de" "$ROOT/app-data/$pkg/device" "device data (Android user $u):"
         for what in data obb; do
             import_data "$WD/media/0/Android/$what/$pkg" "$ROOT/storage/emulated/0/Android/$what/$pkg" "external $what:"
         done
