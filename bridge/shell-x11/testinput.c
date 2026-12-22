@@ -2,10 +2,6 @@
  * the shared desktop. Here it enters the X11 backend's own paths (the key translation, the touch and pointer
  * senders, the CONFIGURE logic). Only with APKLAYER_TEST_INPUT=1: otherwise any app could type into another. */
 #include "x11shell.h"
-#include <xkbcommon/xkbcommon.h>
-
-static struct xkb_keymap *km;
-static struct xkb_state *st;
 
 static struct window *find(const char *name)
 {
@@ -14,40 +10,6 @@ static struct window *find(const char *name)
         if (w->client && w->configured && (!strcmp(W_TARGET(w)->pkg, name) || !strcmp(w->title, name))) return w;
     }
     return NULL;
-}
-
-/* evdev code -> Android keycode and unicode, through a US keymap (keyboard.c's physical_code): the position, as
- * a game or a shortcut reads it. */
-static int32_t key_code(uint32_t evdev, int32_t *uni)
-{
-    if (!km) {
-        struct xkb_context *ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
-        km = ctx ? xkb_keymap_new_from_names(ctx, &(struct xkb_rule_names){ .layout = "us" }, XKB_KEYMAP_COMPILE_NO_FLAGS) : NULL;
-        st = km ? xkb_state_new(km) : NULL;
-        if (ctx) xkb_context_unref(ctx);
-    }
-    *uni = 0;
-    if (!km || !st) return 0;
-    xkb_keysym_t sym = xkb_state_key_get_one_sym(st, evdev + 8);
-    uint32_t ch = xkb_keysym_to_utf32(sym);
-    *uni = (int32_t)ch;
-    if (ch >= 'a' && ch <= 'z') return 29 + (int32_t)(ch - 'a');
-    if (ch >= '0' && ch <= '9') return 7 + (int32_t)(ch - '0');
-    switch (sym) {
-    case XKB_KEY_Return: return 66;
-    case XKB_KEY_BackSpace: return 67;
-    case XKB_KEY_Tab: return 61;
-    case XKB_KEY_space: return 62;
-    case XKB_KEY_Escape: return 4;
-    case XKB_KEY_Delete: return 112;
-    case XKB_KEY_Home: return 3;
-    case XKB_KEY_End: return 123;
-    case XKB_KEY_Up: return 19;
-    case XKB_KEY_Down: return 20;
-    case XKB_KEY_Left: return 21;
-    case XKB_KEY_Right: return 22;
-    default: return 0;
-    }
 }
 
 /* v: {kind, a, b, c}; text: the step's text. Result: 0 done, -2 not possible now, -3 refused/malformed. */
@@ -64,7 +26,7 @@ static int32_t inject(struct window *w, const int32_t *v, const char *text)
          * c carries modifiers to hold for it (Android meta bits: 0x1000 Ctrl), as the seat's state does. */
         int saved = inject_meta;
         inject_meta = v[3];
-        x11_key(w, (uint32_t)v[1], 0, v[2]);
+        kb_inject_key(w, (uint32_t)v[1], v[2]);
         inject_meta = saved;
         return 0;
     }

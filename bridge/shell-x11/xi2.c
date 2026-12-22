@@ -12,7 +12,7 @@ enum { T_STYLUS = 2, T_ERASER = 4 };
 #define BTN_STYLUS 0x14b
 #define BTN_STYLUS2 0x14c
 
-static uint8_t xi_base;
+uint8_t xi2_opcode;   /* XInput2's major opcode: its events are Generic Events of that extension */
 static int have_xi;
 
 struct touchpt { int id; struct window *w; };
@@ -38,7 +38,7 @@ void xi2_init(void)
     const xcb_query_extension_reply_t *r = xcb_get_extension_data(xc, &xcb_input_id);
     if (!r || !r->present) return;
     have_xi = 1;
-    xi_base = r->first_event;
+    xi2_opcode = r->major_opcode;
     struct { xcb_input_event_mask_t h; uint32_t mask; } m;
     m.h.deviceid = XCB_INPUT_DEVICE_ALL;
     m.h.mask_len = 1;
@@ -48,10 +48,8 @@ void xi2_init(void)
              XCB_INPUT_XI_EVENT_MASK_RAW_MOTION;
     xcb_input_xi_select_events(xc, root_window, 1, &m.h);
     xcb_flush(xc);
-    fprintf(stderr, "[x11-shell] XInput2 ready (events at %u)\n", xi_base);
+    fprintf(stderr, "[x11-shell] XInput2 ready (opcode %u)\n", xi2_opcode);
 }
-
-int xi2_event(uint8_t type) { return have_xi && type >= xi_base && type < xi_base + 128; }
 
 static void send_touch(int action, int id, int x, int y)
 {
@@ -76,10 +74,20 @@ static void pen_emit(struct pen *p, int action)
     p->dirty = 0;
 }
 
-static struct pen *pen_for(uint16_t id)
+static uint16_t pen_devices[16];
+static int pen_device(uint16_t id)
+{
+    for (unsigned i = 0; i < sizeof pen_devices / sizeof *pen_devices; i++)
+        if (pen_devices[i] && pen_devices[i] == id) return 1;
+    return 0;
+}
+static struct pen *pen_for(uint16_t id, int pen)
 {
     for (unsigned i = 0; i < sizeof pens / sizeof *pens; i++)
         if (pens[i].id == id) return &pens[i];
+    if (!pen) return NULL;
+    for (unsigned i = 0; i < sizeof pen_devices / sizeof *pen_devices; i++)
+        if (!pen_devices[i]) { pen_devices[i] = id; break; }
     for (unsigned i = 0; i < sizeof pens / sizeof *pens; i++)
         if (!pens[i].id) { pens[i].id = id; pens[i].type = T_STYLUS; return &pens[i]; }
     return NULL;
@@ -140,9 +148,9 @@ void pointerlock_set(struct window *w, int on)
 
 static int nav_finger;   /* finger id on the navigation strip (the bar's, not the app's) */
 
-void xi2_events(xcb_generic_event_t *ev, uint8_t type)
+/* et: the Generic Event's event_type (XCB_INPUT_TOUCH_BEGIN ... XCB_INPUT_GESTURE_SWIPE_END) */
+void xi2_events(xcb_generic_event_t *ev, uint16_t et)
 {
-    uint16_t et = type - xi_base;
     if (et == XCB_INPUT_TOUCH_BEGIN || et == XCB_INPUT_TOUCH_UPDATE || et == XCB_INPUT_TOUCH_END) {
         xcb_input_touch_begin_event_t *e = (void *)ev;
         int id = (int)e->detail;
@@ -180,10 +188,11 @@ void xi2_events(xcb_generic_event_t *ev, uint8_t type)
     }
     if (et == XCB_INPUT_BUTTON_PRESS || et == XCB_INPUT_BUTTON_RELEASE || et == XCB_INPUT_MOTION) {
         xcb_input_button_press_event_t *e = (void *)ev;
-        struct pen *p = pen_for(e->sourceid);
-        if (!p) return;
         xcb_input_fp3232_t *ax = xcb_input_button_press_axisvalues(e);
         int n = xcb_input_button_press_axisvalues_length(e);
+        if (n <= 2 && !pen_device(e->sourceid)) return;   /* a mouse (x, y only): not a pen */
+        struct pen *p = pen_for(e->sourceid, n > 2);
+        if (!p) return;
         struct window *w = window_for_window(e->event);
         if (et == XCB_INPUT_MOTION) {
             pen_axis(p, ax, n, w);

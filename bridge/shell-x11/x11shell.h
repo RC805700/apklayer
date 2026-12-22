@@ -122,9 +122,11 @@ struct window {
     int configured;
     int mapped;
     int activated;              /* it has the input focus */
+    int minimized;              /* the WM unmapped it (iconic): Android's stop state */
     int suspended;              /* the compositor suspended it (never on X11) */
     int mobile;
     int mode;
+    int lock, pre_w, pre_h;     /* orientation lock (MSG_WINDOW_SIZE): 0 none, 1 landscape, 2 portrait; the shape before it */
     int navbar_pref;
     int fullscreen, maximized;
     int nav_hidden, nav_h, nav_layer;
@@ -180,7 +182,7 @@ extern int have_dri3, have_present, have_shm, have_randr;
 extern uint8_t dri3_base, present_base, present_opcode;
 extern xcb_atom_t atom_wm_protocols, atom_wm_delete, atom_wm_name, atom_net_wm_name, atom_utf8,
                  atom_net_wm_state, atom_net_wm_state_fullscreen, atom_net_wm_state_max_v,
-                 atom_net_wm_state_max_h, atom_net_active, atom_net_frame_extents,
+                 atom_net_wm_state_max_h, atom_net_wm_state_hidden, atom_wm_state, atom_net_active, atom_net_frame_extents,
                  atom_wm_class, atom_net_wm_window_type, atom_net_wm_window_type_dialog, atom_net_wm_pid, atom_net_moveresize,
                  atom_clipboard, atom_primary, atom_targets, atom_string, atom_uri_list;
 
@@ -247,6 +249,8 @@ void ewmh_state(xcb_window_t xwin, xcb_atom_t state, int on);
 void window_to_app(const struct window *w, int *x, int *y);
 void window_close(struct window *w);
 void window_focus(struct window *w, int focused);
+void window_send_state(struct window *w);
+void window_check_minimized(struct window *w);
 void window_present(struct window *w, xcb_pixmap_t pixmap, int buf, int temporary, const int32_t *damage);
 void present_forget_window(struct window *w);
 void window_present_slot(struct window *w, xcb_pixmap_t pixmap, int bw, int bh, int slot);
@@ -287,14 +291,22 @@ void framecb_fire(void);              /* run the callbacks that are due */
 
 void input_init(void);
 void input_events(xcb_generic_event_t *ev);
-void x11_key(struct window *w, uint32_t evdev, uint16_t state, int down);   /* the key path, by evdev code */
+/* keyboard.c: xkbcommon (xkbcommon-x11) translation, layouts, compose, MSG_LAYOUT */
+void kb_init(void);
+int kb_event(uint8_t type, xcb_generic_event_t *ev);
+void kb_key_event(struct window *w, xcb_key_press_event_t *e, int down);
+void kb_inject_key(struct window *w, uint32_t evdev, int down);
+void kb_layout_report(int force);
+int32_t x11_keysym_to_android(uint32_t sym, int32_t *uni);
+extern int inject_meta;   /* test input: Android meta bits held for one key */
 void xi2_init(void);
-int xi2_event(uint8_t type);
-void xi2_events(xcb_generic_event_t *ev, uint8_t type);
+void xi2_events(xcb_generic_event_t *ev, uint16_t et);
+extern uint8_t xi2_opcode;   /* XInput2's major opcode (Generic Events of that extension) */
 void xi2_forget_window(struct window *w);
 void pointerlock_set(struct window *w, int on);
 int pointerlock_wanted(const struct window *w);
-uint32_t kb_android_meta(void);   /* Android KeyEvent meta bits of the modifiers held now */
+uint32_t kb_android_meta(void);   /* Android KeyEvent meta bits of the modifiers held now (keyboard.c) */
+uint32_t kb_core_meta(uint16_t state);   /* the core event state bits as Android meta (fallback without XKB) */
 void cursor_init(void);
 void cursor_for(struct window *w, int x, int y);
 void cursor_text(struct window *w);

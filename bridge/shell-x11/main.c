@@ -19,25 +19,25 @@ int output_refresh_mhz = 60000, output_w, output_h, output_mm_w, output_mm_h, ou
 int debug_input;
 void *text_mgr;   /* no zwp_text_input_v3 on X11 */
 int have_dri3, have_present, have_shm, have_randr;
-uint8_t dri3_base, present_base, present_opcode;
+uint8_t dri3_base, present_base, present_opcode, randr_base;
 
 xcb_atom_t atom_wm_protocols, atom_wm_delete, atom_wm_name, atom_net_wm_name, atom_utf8,
            atom_net_wm_state, atom_net_wm_state_fullscreen, atom_net_wm_state_max_v,
-           atom_net_wm_state_max_h, atom_net_active, atom_net_frame_extents,
+           atom_net_wm_state_max_h, atom_net_wm_state_hidden, atom_wm_state, atom_net_active, atom_net_frame_extents,
            atom_wm_class, atom_net_wm_window_type, atom_net_wm_window_type_dialog, atom_net_wm_pid, atom_net_moveresize,
            atom_clipboard, atom_primary, atom_targets, atom_string, atom_uri_list;
 
 static const char *atom_names[] = {
     "WM_PROTOCOLS", "WM_DELETE_WINDOW", "WM_NAME", "_NET_WM_NAME", "UTF8_STRING",
     "_NET_WM_STATE", "_NET_WM_STATE_FULLSCREEN", "_NET_WM_STATE_MAXIMIZED_VERT",
-    "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_ACTIVE_WINDOW", "_NET_FRAME_EXTENTS",
+    "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_HIDDEN", "WM_STATE", "_NET_ACTIVE_WINDOW", "_NET_FRAME_EXTENTS",
     "WM_CLASS", "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_DIALOG", "_NET_WM_PID", "_NET_WM_MOVERESIZE",
     "CLIPBOARD", "PRIMARY", "TARGETS", "STRING", "text/uri-list"
 };
 static xcb_atom_t *atom_vars[] = {
     &atom_wm_protocols, &atom_wm_delete, &atom_wm_name, &atom_net_wm_name, &atom_utf8,
     &atom_net_wm_state, &atom_net_wm_state_fullscreen, &atom_net_wm_state_max_v,
-    &atom_net_wm_state_max_h, &atom_net_active, &atom_net_frame_extents,
+    &atom_net_wm_state_max_h, &atom_net_wm_state_hidden, &atom_wm_state, &atom_net_active, &atom_net_frame_extents,
     &atom_wm_class, &atom_net_wm_window_type, &atom_net_wm_window_type_dialog, &atom_net_wm_pid, &atom_net_moveresize,
     &atom_clipboard, &atom_primary, &atom_targets, &atom_string, &atom_uri_list
 };
@@ -68,29 +68,64 @@ static void init_extensions(void)
     present_base = r ? r->first_event : 0;
     present_opcode = r ? r->major_opcode : 0;
     r = xcb_get_extension_data(xc, exts[2]); have_shm = r && r->present;
-    r = xcb_get_extension_data(xc, exts[3]); have_randr = r && r->present;
+    r = xcb_get_extension_data(xc, exts[3]); have_randr = r && r->present; randr_base = r ? r->first_event : 0;
 }
 
-/* The screen's refresh (RandR modes), used until Present's complete events refine it. */
+/* The screen's mode: size, physical size and refresh (the active CRTC's mode through RandR; the
+ * highest refresh mode as a fallback). Read at start and again on a RandR screen change. */
+static int outputs_ready;
 static void read_refresh(void)
 {
-    output_w = screen->width_in_pixels;
-    output_h = screen->height_in_pixels;
-    output_mm_w = screen->width_in_millimeters;
-    output_mm_h = screen->height_in_millimeters;
-    if (!have_randr) return;
-    xcb_randr_get_screen_resources_reply_t *r = xcb_randr_get_screen_resources_reply(xc,
-        xcb_randr_get_screen_resources(xc, root_window), NULL);
-    if (!r) return;
-    xcb_randr_mode_info_t *m = xcb_randr_get_screen_resources_modes(r);
-    double best = 0;
-    for (int i = 0; i < xcb_randr_get_screen_resources_modes_length(r); i++)
-        if (m[i].htotal && m[i].vtotal && m[i].dot_clock) {
-            double hz = m[i].dot_clock * 1000.0 / (m[i].htotal * m[i].vtotal);
-            if (hz > 20 && hz < 400 && hz > best) best = hz;
+    int ow = screen->width_in_pixels, oh = screen->height_in_pixels;
+    int omw = screen->width_in_millimeters, omh = screen->height_in_millimeters;
+    int refresh = 0;
+    xcb_randr_get_screen_resources_reply_t *r = have_randr
+        ? xcb_randr_get_screen_resources_reply(xc, xcb_randr_get_screen_resources(xc, root_window), NULL) : NULL;
+    if (r) {
+        xcb_randr_mode_info_t *modes = xcb_randr_get_screen_resources_modes(r);
+        int nm = xcb_randr_get_screen_resources_modes_length(r);
+        xcb_randr_output_t *outs = xcb_randr_get_screen_resources_outputs(r);
+        int no = xcb_randr_get_screen_resources_outputs_length(r);
+        for (int i = 0; i < no && !refresh; i++) {
+            xcb_randr_get_output_info_reply_t *oi = xcb_randr_get_output_info_reply(xc,
+                xcb_randr_get_output_info(xc, outs[i], r->config_timestamp), NULL);
+            if (!oi) continue;
+            xcb_randr_crtc_t crtc = oi->crtc;
+            free(oi);
+            if (crtc == XCB_NONE) continue;
+            xcb_randr_get_crtc_info_reply_t *ci = xcb_randr_get_crtc_info_reply(xc,
+                xcb_randr_get_crtc_info(xc, crtc, r->config_timestamp), NULL);
+            if (!ci) continue;
+            xcb_randr_mode_t mode = ci->mode;
+            free(ci);
+            for (int j = 0; j < nm; j++)
+                if (modes[j].id == mode && modes[j].htotal && modes[j].vtotal && modes[j].dot_clock) {
+                    double hz = modes[j].dot_clock * 1000.0 / (modes[j].htotal * modes[j].vtotal);
+                    if (hz > 20 && hz < 400) refresh = (int)(hz * 1000 + 0.5);
+                    break;
+                }
         }
-    if (best > 0) output_refresh_mhz = (int)(best * 1000);
-    free(r);
+        if (!refresh) {
+            double best = 0;
+            for (int i = 0; i < nm; i++)
+                if (modes[i].htotal && modes[i].vtotal && modes[i].dot_clock) {
+                    double hz = modes[i].dot_clock * 1000.0 / (modes[i].htotal * modes[i].vtotal);
+                    if (hz > 20 && hz < 400 && hz > best) best = hz;
+                }
+            if (best > 0) refresh = (int)(best * 1000);
+        }
+        free(r);
+    }
+    int changed = outputs_ready && (ow != output_w || oh != output_h || omw != output_mm_w || omh != output_mm_h
+                                    || (refresh && refresh != output_refresh_mhz));
+    if (refresh) output_refresh_mhz = refresh;
+    output_w = ow; output_h = oh; output_mm_w = omw; output_mm_h = omh;
+    if (changed) {
+        if (refresh) display_refresh_changed();   /* the screens changed under the session: tell the apps */
+        for (int i = 0; i < MAX_WINDOWS; i++)
+            if (windows[i].client && windows[i].configured) window_send_configure(&windows[i]);
+    }
+    outputs_ready = 1;
 }
 
 /* The desktop's UI scale from the X resource Xft.dpi (a HiDPI session sets it, typically 192 for 200 %): the X11
@@ -187,7 +222,9 @@ static void window_event(xcb_generic_event_t *ev)
         if (w) window_send_configure(w);
     } else if (type == XCB_PROPERTY_NOTIFY) {
         xcb_property_notify_event_t *e = (void *)ev;
-        if (e->window == root_window && e->atom == atom_resource_manager) read_ui_scale();   /* the XSettings daemon changed Xft.dpi */
+        struct window *w = window_for_window(e->window);
+        if (w && (e->atom == atom_net_wm_state || e->atom == atom_wm_state)) window_check_minimized(w);
+        else if (e->window == root_window && e->atom == atom_resource_manager) read_ui_scale();   /* the XSettings daemon changed Xft.dpi */
     }
 }
 
@@ -216,6 +253,7 @@ int main(int argc, char **argv)
     { uint32_t mask = XCB_EVENT_MASK_PROPERTY_CHANGE; xcb_change_window_attributes(xc, root_window, XCB_CW_EVENT_MASK, &mask); }  /* Xft.dpi changes */
     intern_atoms();
     init_extensions();
+    if (have_randr) xcb_randr_select_input(xc, root_window, XCB_RANDR_NOTIFY_MASK_SCREEN_CHANGE);   /* a mode/display change re-reads the screen */
     read_refresh();
     read_ui_scale();
     if (query_display) {
@@ -289,8 +327,6 @@ int main(int argc, char **argv)
                     xcb_generic_error_t *er = (void *)ev;
                     fprintf(stderr, "[x11-shell] X error %u (opcode %u/%u, resource %u)\n",
                             er->error_code, er->major_code, er->minor_code, er->resource_id);
-                } else if (xi2_event(t)) {
-                    xi2_events(ev, t);
                 } else if (t == XCB_GE_GENERIC) {
                     xcb_ge_generic_event_t *ge = (void *)ev;
                     if (ge->extension == present_opcode) {
@@ -299,9 +335,18 @@ int main(int argc, char **argv)
                             if (getenv("APKLAYER_DEBUG_INPUT")) fprintf(stderr, "[x11-shell] present complete serial %u of %u\n", pc->serial, pc->window);
                             vsync_complete(pc->serial, pc->ust);
                         }
+                    } else if (xi2_opcode && ge->extension == xi2_opcode) {
+                        xi2_events(ev, ge->event_type);   /* touch, pen, captured mouse (xi2.c) */
                     }
+                } else if (kb_event(t, ev)) {
+                    /* XKB state or keymap changed (keyboard.c) */
+                } else if (have_randr && randr_base && t == randr_base + XCB_RANDR_SCREEN_CHANGE_NOTIFY) {
+                    read_refresh();
+                } else if ((t & 0x7f) == XCB_PROPERTY_NOTIFY) {
+                    clipboard_events(ev);   /* the selection transfer's property on its window */
+                    window_event(ev);       /* Xft.dpi on the root, a window's state (minimized) */
                 } else if ((t & 0x7f) == XCB_SELECTION_NOTIFY || (t & 0x7f) == XCB_SELECTION_CLEAR
-                           || (t & 0x7f) == XCB_SELECTION_REQUEST || (t & 0x7f) == XCB_PROPERTY_NOTIFY) {
+                           || (t & 0x7f) == XCB_SELECTION_REQUEST) {
                     clipboard_events(ev);
                 } else if ((t & 0x7f) == XCB_KEY_PRESS || (t & 0x7f) == XCB_KEY_RELEASE ||
                            (t & 0x7f) == XCB_BUTTON_PRESS || (t & 0x7f) == XCB_BUTTON_RELEASE ||

@@ -2,8 +2,10 @@
  * present means the app never waits for an answer the shell cannot give. */
 #include "x11shell.h"
 
+static int gamemode_flag;
 void window_gamemode(int on)
 {
+    gamemode_flag = !!on;
     for (int i = 0; i < MAX_WINDOWS; i++)
         if (windows[i].xwin) window_set_fullscreen(&windows[i], on);
 }
@@ -11,7 +13,7 @@ void window_gamemode(int on)
 /* bridge/shell/window.c's game mode check, used by the shared keymap.c: gamescope or `apklayer gamemode`. */
 int gamemode_wanted(void)
 {
-    return getenv("GAMESCOPE_WAYLAND_DISPLAY") != NULL || getenv("APKLAYER_GAMEMODE") != NULL;
+    return gamemode_flag || getenv("GAMESCOPE_WAYLAND_DISPLAY") != NULL || getenv("APKLAYER_GAMEMODE") != NULL;
 }
 
 /* bridge/shell/textinput.c's cursor rectangle (text-input-v3, used by the shared client.c): the X11 input methods

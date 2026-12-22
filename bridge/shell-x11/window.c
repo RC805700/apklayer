@@ -75,14 +75,18 @@ int x11_display_density(void)
 int window_has_navbar(const struct window *w)
 {
     int deskbar = !w->mobile && (w->navbar_pref == NB_ON || w->navbar_pref == NB_AUTO);
+    if (deskbar && w->fullscreen) deskbar = 0;   /* fullscreen: the whole output, no bar (geometry.c window_nav) */
     return (w->mobile || deskbar) && !w->nav_hidden;
 }
 
 void window_metrics(struct window *w)
 {
+    int s = output_scale > 0 ? output_scale : 100;
     int dpi = x11_display_density();
-    int px = (48 * dpi + 80) / 160;
-    w->nav_h = window_has_navbar(w) ? px : 0;
+    int px = (48 * dpi + 80) / 160;   /* physical pixels of Android's 48 dp bar */
+    /* logical pixels like Wayland's mobile.c metrics: nav.c draws it at the scale and
+     * window_send_configure converts to the app's pixels */
+    w->nav_h = window_has_navbar(w) ? (px * 100 + s / 2) / s : 0;
 }
 
 void window_send_configure(struct window *w)
@@ -95,7 +99,9 @@ void window_send_configure(struct window *w)
     int cw = pw * 100 / scale;
     int ch = ph * 100 / scale;
     window_metrics(w);
-    int32_t v[10] = { W_ID(w), cw, ch, scale, x11_display_density(), w->nav_h, w->mobile, output_w * 100 / scale, output_h * 100 / scale, w->ime_px };
+    int nav_px = (w->nav_h * scale + 50) / 100;   /* the app's pixels (CONFIGURE: navigation bar px) */
+    /* the output's physical pixels, as Wayland sends (Display.getRealSize / maximum window metrics) */
+    int32_t v[10] = { W_ID(w), cw, ch, scale, x11_display_density(), nav_px, w->mobile, output_w, output_h, w->ime_px };
     w->shown_lw = cw;
     w->cfg_w = cw; w->cfg_h = ch;
     send_msg(W_TARGET(w), MSG_CONFIGURE, v, 10);
@@ -104,17 +110,54 @@ void window_send_configure(struct window *w)
      * into the old one (the "dpi changed" look on a window resize). As geometry.c on Wayland: the
      * window's own id, and the turn the app is composed at (always 0 on X11). */
     if (w->proxy)
-        send_msg(w->client, MSG_CONFIGURE, (int32_t[]){ w->id, cw, ch, scale, x11_display_density(), w->nav_h, w->mobile, output_w * 100 / scale, output_h * 100 / scale, w->ime_px, w->turn }, 11);
+        send_msg(w->client, MSG_CONFIGURE, (int32_t[]){ w->id, cw, ch, scale, x11_display_density(), nav_px, w->mobile, output_w, output_h, w->ime_px, w->turn }, 11);
     send_msg(W_TARGET(w), MSG_DISPLAY, (int32_t[]){ output_refresh_mhz }, 1);
     w->configured = 1;
     nav_update(w);   /* the bar the display composes, at the new size (nav.c) */
 }
 
+/* {id, flags}: bit0 active (focused), bit1 minimized (Android's stop state), as geometry.c */
+void window_send_state(struct window *w)
+{
+    send_msg(W_TARGET(w), MSG_STATE, (int32_t[]){ W_ID(w), (w->activated ? 1 : 0) | (w->minimized ? 2 : 0) }, 2);
+}
+
+/* The window manager minimized the window: _NET_WM_STATE_HIDDEN or ICCCM WM_STATE
+ * IconicState (the state of a minimized window, and of one on a hidden workspace). */
+void window_check_minimized(struct window *w)
+{
+    if (!w->client || !w->xwin) return;
+    int hidden = 0;
+    xcb_get_property_reply_t *r = xcb_get_property_reply(xc,
+        xcb_get_property(xc, 0, w->xwin, atom_net_wm_state, XCB_ATOM_ATOM, 0, 64), NULL);
+    if (r) {
+        if (r->format == 32 && r->type == XCB_ATOM_ATOM) {
+            int n = xcb_get_property_value_length(r) / 4;
+            xcb_atom_t *a = xcb_get_property_value(r);
+            for (int i = 0; i < n; i++) if (a[i] == atom_net_wm_state_hidden) hidden = 1;
+        }
+        free(r);
+    }
+    if (!hidden) {
+        r = xcb_get_property_reply(xc, xcb_get_property(xc, 0, w->xwin, atom_wm_state, XCB_ATOM_ANY, 0, 2), NULL);
+        if (r) {
+            if (r->format == 32 && r->type == atom_wm_state && xcb_get_property_value_length(r) >= 4)
+                hidden = *(uint32_t *)xcb_get_property_value(r) == 3;   /* IconicState */
+            free(r);
+        }
+    }
+    if (hidden != w->minimized) {
+        w->minimized = hidden;
+        if (debug_input) fprintf(stderr, "[x11-shell] window %d %s\n", w->id, hidden ? "minimized" : "restored");
+        window_send_state(w);
+    }
+}
+
 void window_focus(struct window *w, int focused)
 {
     w->activated = focused;
-    send_msg(W_TARGET(w), MSG_STATE, (int32_t[]){ W_ID(w), focused ? 1 : 0 }, 2);
-    if (focused) { last_input_serial++; clipboard_push_to(w); }
+    window_send_state(w);
+    if (focused) { last_input_serial++; clipboard_push_to(w); kb_layout_report(1); }
 }
 
 void window_close(struct window *w)
@@ -138,9 +181,11 @@ void ewmh_state(xcb_window_t xwin, xcb_atom_t state, int on)
 
 void window_set_fullscreen(struct window *w, int on)
 {
+    if (w->fullscreen == on) return;
     w->fullscreen = on;
     ewmh_state(w->xwin, atom_net_wm_state_fullscreen, on);
     xcb_flush(xc);
+    if (w->configured) window_send_configure(w);   /* the desktop bar hides in fullscreen (window_has_navbar) */
 }
 
 void window_set_mode(struct window *w, int mode)
@@ -159,10 +204,45 @@ void window_set_mode(struct window *w, int mode)
     window_send_configure(w);
 }
 
+/* ICCCM size hints: a minimum size and the locked shape while the app fixes its orientation. */
+static void apply_size_hints(struct window *w)
+{
+    xcb_size_hints_t hints = { 0 };
+    xcb_icccm_size_hints_set_min_size(&hints, 160, 160);
+    if (w->lock && w->cfg_w > 0 && w->cfg_h > 0 && (w->cfg_w > w->cfg_h) == (w->lock == 1))
+        xcb_icccm_size_hints_set_aspect(&hints, w->cfg_w, w->cfg_h, w->cfg_w, w->cfg_h);
+    xcb_icccm_set_wm_size_hints(xc, w->xwin, XCB_ATOM_WM_NORMAL_HINTS, &hints);
+}
+
+/* The app fixed its orientation (MSG_WINDOW_SIZE): the window takes that shape, fitted to
+ * 85% of the work area (geometry.c's fit_size), and returns to the shape before when the
+ * other orientation is asked for. X11 has no content rotation (turn): a mobile window is
+ * maximized and keeps the output's shape. */
 void window_request_size(struct window *w, int lw, int lh)
 {
-    if (lw <= 0 || lh <= 0) return;
-    uint32_t vals[2] = { (uint32_t)lw, (uint32_t)lh };
+    w->lock = lw <= 0 || lh <= 0 ? 0 : lw > lh ? 1 : lw < lh ? 2 : 0;
+    apply_size_hints(w);
+    if (!w->configured || !w->lock || (w->cfg_w > w->cfg_h) == (w->lock == 1)) return;   /* already that shape */
+    if (w->mobile) return;
+    int fw, fh;
+    if (w->pre_w > 0 && (w->pre_w > w->pre_h) == (w->lock == 1)) { fw = w->pre_w; fh = w->pre_h; w->pre_w = w->pre_h = 0; }
+    else {
+        if (!w->pre_w && !w->fullscreen) { w->pre_w = w->cfg_w; w->pre_h = w->cfg_h; }
+        int scale = output_scale > 0 ? output_scale : 100;
+        int aw = output_w * 100 / scale, ah = output_h * 100 / scale - 32;
+        int maxw = aw * 85 / 100, maxh = ah * 85 / 100;
+        fw = lw; fh = lh;
+        if (maxw <= 0 || maxh <= 0 || fw <= 0 || fh <= 0) return;
+        if (fw > maxw || fh > maxh) {
+            if ((long)lw * maxh > (long)lh * maxw) { fw = maxw; fh = (int)((long)lh * maxw / lw); }
+            else { fh = maxh; fw = (int)((long)lw * maxh / lh); }
+        }
+    }
+    if (fw == w->cfg_w && fh == w->cfg_h) return;
+    int scale = output_scale > 0 ? output_scale : 100;
+    uint32_t vals[2] = { (uint32_t)((fw * scale + 50) / 100), (uint32_t)((fh * scale + 50) / 100) };
+    if (debug_input) fprintf(stderr, "[x11-shell] request size %dx%d lock=%d cfg %dx%d -> %dx%d logical (%ux%u px)\n",
+                             lw, lh, w->lock, w->cfg_w, w->cfg_h, fw, fh, vals[0], vals[1]);
     xcb_configure_window(xc, w->xwin, XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT, vals);
     xcb_flush(xc);
 }
@@ -172,7 +252,12 @@ void window_nav_visible(struct window *w, int visible)
     w->nav_hidden = !visible;
     if (w->configured) window_send_configure(w);
 }
-void window_nav_layer(struct window *w) { w->nav_layer = 1; }   /* every X11 window: the display composes the bar */
+void window_nav_layer(struct window *w)
+{
+    if (w->nav_layer) return;
+    w->nav_layer = 1;   /* every X11 window: the display composes the bar */
+    if (w->configured) nav_update(w);
+}
 
 /* The bottom strip of the content is the navigation bar's (touch.c/pointer.c's check against a remote bar). y and the
  * window's size are physical pixels; nav_h is the logical inset the app was told. */
@@ -206,16 +291,19 @@ void window_set_dark(struct window *w, int dark)
 
 void window_attach_input(struct client *c, int own_id, const char *title)
 {
+    snprintf(c->attach_title, sizeof c->attach_title, "%s", title);   /* remembered: the window may not exist yet */
+    c->attach_id = own_id;
     for (int i = 0; i < MAX_WINDOWS; i++) {
         struct window *w = &windows[i];
-        if (w->client && !strncmp(w->title, title, sizeof w->title - 1)) {
+        if (w->client && !strcmp(w->title, c->attach_title)) {
             w->proxy = c; w->proxy_id = own_id;
+            c->attach_title[0] = 0;
             fprintf(stderr, "[x11-shell] %s took over window '%s'\n", c->pkg, title);
             window_send_configure(w);
+            window_send_state(w);
             return;
         }
     }
-    (void)c; (void)own_id;
 }
 
 void window_drop_proxy(struct client *c)
@@ -300,13 +388,10 @@ void window_create(struct client *c, int id, int width, int height, const char *
     uint32_t pid = (uint32_t)c->pid;
     xcb_change_property(xc, XCB_PROP_MODE_REPLACE, w->xwin, atom_net_wm_pid, XCB_ATOM_CARDINAL, 32, 1, &pid);
     xcb_change_property(xc, XCB_PROP_MODE_REPLACE, w->xwin, atom_wm_protocols, XCB_ATOM_ATOM, 32, 1, &atom_wm_delete);
-    if (parent) {
-        xcb_change_property(xc, XCB_PROP_MODE_REPLACE, w->xwin, XCB_ATOM_WM_TRANSIENT_FOR, XCB_ATOM_WINDOW, 32, 1, &parent);
-        xcb_change_property(xc, XCB_PROP_MODE_REPLACE, w->xwin, atom_net_wm_window_type, XCB_ATOM_ATOM, 32, 1, &atom_net_wm_window_type_dialog);
-    }
+    if (parent) xcb_change_property(xc, XCB_PROP_MODE_REPLACE, w->xwin, XCB_ATOM_WM_TRANSIENT_FOR, XCB_ATOM_WINDOW, 32, 1, &parent);
+    if (dialog) xcb_change_property(xc, XCB_PROP_MODE_REPLACE, w->xwin, atom_net_wm_window_type, XCB_ATOM_ATOM, 32, 1, &atom_net_wm_window_type_dialog);
 
-    xcb_size_hints_t hints = { 0 };
-    xcb_icccm_set_wm_size_hints(xc, w->xwin, XCB_ATOM_WM_NORMAL_HINTS, &hints);
+    apply_size_hints(w);
     if (w->mode == WM_MOBILE) {
         ewmh_state(w->xwin, atom_net_wm_state_max_v, 1);
         ewmh_state(w->xwin, atom_net_wm_state_max_h, 1);
@@ -332,4 +417,8 @@ void window_create(struct client *c, int id, int width, int height, const char *
     }
     fprintf(stderr, "[x11-shell] window %d for %s: %dx%d '%s'\n", id, c->pkg, w->w, w->h, w->title);
     window_send_configure(w);
+    /* an app that asked to attach before the window was created (window_attach_input) */
+    for (int i = 0; i < MAX_CLIENTS; i++)
+        if (clients[i].fd >= 0 && clients[i].attach_title[0] && !strcmp(clients[i].attach_title, w->title))
+            window_attach_input(&clients[i], clients[i].attach_id, w->title);
 }
