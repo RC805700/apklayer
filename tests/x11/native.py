@@ -4,8 +4,9 @@ Private Xvfb servers and fake shell clients (the X11 shell's socket protocol).
 
 Covers: window identity (app label title, WM_CLASS, _NET_WM_ICON) and the splash shown before the
 first frame; CONFIGURE (logical size, scale, density, per-window scale, monitor output); orientation
-lock (desktop resize, mobile style turn with MSG_CONFIGURE turn and input rotation); rebuffer in
-place; initial size fitted to the work area; TEST_LAYOUT/WHEEL/PEN/SCALE/OUTPUT/SUSPEND; rich
+lock (desktop resize, mobile style turn with MSG_CONFIGURE turn and input rotation); per-monitor
+output size and density (RandR 1.5 virtual monitors); rebuffer in place; initial size fitted to
+the work area; TEST_LAYOUT/WHEEL/PEN/SCALE/OUTPUT/SUSPEND; rich
 clipboard (HTML, image, copied files) and PRIMARY fallback; XDND drops; minimized state.
 
 Usage: tests/x11/native.py [path-to-apklayer-shell-x11]
@@ -388,7 +389,7 @@ def test_clipboard_dnd_state():
         m = c.wait(131, 4); assert r.returncode == 0 and m, "no MSG_DROP for uri-list"
         d = m[1]; wid, x, y = struct.unpack("<3i", d[:12]); tl = struct.unpack("<I", d[12:16])[0]
         _, _, _, _, fdir = (d[16+tl:].split(b"\0") + [b""]*5)[:5]
-        assert fdir and open(os.path.join(fdir.decode(), "dropnote.txt" if False else "note.txt")).read() == "attachment contents"
+        assert fdir and open(os.path.join(fdir.decode(), "note.txt")).read() == "attachment contents"
         r = subprocess.run([dndsource, sh.display, xid, "text", "dragged text"], env=sh.env, capture_output=True)
         m = c.wait(131, 4); assert m, "no MSG_DROP for text"
         tl = struct.unpack("<I", m[1][12:16])[0]; assert m[1][16:16+tl] == b"dragged text"
