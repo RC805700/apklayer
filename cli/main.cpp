@@ -202,7 +202,8 @@ int main(int argc, char** argv) {
     if (cmd == "reconvert" && n == 2) return reconvert(layout, inst, args[1]);
     if (cmd == "run" && n == 2) {
         std::string target = args[1];
-        if (exists(target)) target = installApp(layout, inst, {target});
+        // only a regular file is an APK to install first: a package name can be a directory in the working directory ($HOME/io.github.quillpad, an app's data dir)
+        if (isFile(target)) target = installApp(layout, inst, {target});
         return runApp(layout, inst, target, RunMode::App);
     }
     if (opens) return openCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));

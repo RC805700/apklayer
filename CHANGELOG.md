@@ -1,3 +1,6 @@
+## 2026-12-22: apklayer run: a package name that is also a local directory
+- `apklayer run <package>` installs its argument first only when it is a regular file (an APK/archive); a directory with the package's name in the working directory (e.g. `~/io.github.quillpad`, an old app data dir) is no longer taken for an APK (`apklayer: not an installable package: io.github.quillpad` when launched from the manager or a desktop entry with cwd `$HOME`). Checked: `cd ~ && apklayer run io.github.quillpad` opens the app.
+
 ## 2026-12-22: apklayer: restart a stale session shell after an update
 - `ensureShell` compares the running session shell's `/proc/<pid>/exe` inode with the installed `shellBinary()`; when an install replaced the shell file (the session shell outlives instances and `stop` never ends it), the next launch ends the old shell and starts the new binary ("apklayer: restarting the window shell (its binary was updated)"). Without this, apps launched after an update ran against the old shell while their JVMs came from the new runtime. Checked by replacing the installed shell binary while a shell was running: the next `apklayer run io.github.quillpad` restarted the shell and Quillpad opened with the new shell's title/class/splash.
 

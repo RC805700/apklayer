@@ -17,6 +17,7 @@ std::string homeDir();
 std::string getenvOr(const char* name, const std::string& fallback);
 bool exists(const std::string& path);
 bool isDir(const std::string& path);
+bool isFile(const std::string& path);
 bool isExecutable(const std::string& path);
 std::string realPath(const std::string& path);
 std::string dirName(const std::string& path);

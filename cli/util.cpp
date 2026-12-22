@@ -61,6 +61,11 @@ bool isDir(const std::string& path) {
     return stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
 
+bool isFile(const std::string& path) {
+    struct stat st;
+    return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
 bool isExecutable(const std::string& path) { return access(path.c_str(), X_OK) == 0 && !isDir(path); }
 
 std::string realPath(const std::string& path) {
