@@ -76,11 +76,20 @@ has_data() {
     return 1
 }
 if [ "$LIST" = 1 ]; then
+    apps=${XDG_DATA_HOME:-$HOME/.local/share}/applications
     for p in $(all_pkgs); do
         apk=$(ls "$WD"/app/~~*/"$p"-*/base.apk 2>/dev/null | head -1)
         [ -n "$apk" ] || apk=$(ls "$WD"/app/~~*/"$p"-*/*.apk 2>/dev/null | head -1)
         if has_data "$p"; then d="has data"; else d="apk only"; fi
-        printf '%s\t%s\t%s\n' "$p" "$d" "$apk"
+        # Waydroid already extracted each app's name and icon into its desktop entry
+        entry=$apps/waydroid.$p.desktop
+        [ -f "$entry" ] || entry=/usr/share/applications/waydroid.$p.desktop
+        label= icon=
+        if [ -f "$entry" ]; then
+            label=$(sed -n 's/^Name=//p' "$entry" | head -1)
+            icon=$(sed -n 's/^Icon=//p' "$entry" | head -1)
+        fi
+        printf '%s\t%s\t%s\t%s\t%s\n' "$p" "$d" "$apk" "$label" "$icon"
     done
     exit 0
 fi

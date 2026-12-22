@@ -32,6 +32,8 @@ export component AppWindow inherits MaterialWindow {
     out property <bool> is-dark: Palette.color-scheme == ColorScheme.dark;
     // set on a width change, not bound to the width: the rail's presence changes the window's own minimum width (a binding loop)
     property <bool> wide;
+    // the Waydroid dialog's content width: the dialog sizes to its minimum (420 with its padding) when wide, the screen on a phone
+    property <length> waydroid-content-w: !root.wide ? root.width - 2 * MaterialStyleMetrics.padding_24 : 420px - 2 * MaterialStyleMetrics.padding_24;
     property <bool> expanded;
     // a phone turned on its side: no app bar, a bottom bar of icons (the room goes to the page)
     property <bool> short: root.height < 420px;
@@ -262,15 +264,16 @@ export component AppWindow inherits MaterialWindow {
         VerticalLayout {
             min-width: 420px;  // wide windows: the dialog's own width, not its narrowest text
             spacing: MaterialStyleMetrics.spacing_8;
-            MaterialText { max-width: 420px; wrap: word-wrap; text: "Apps installed in Waydroid: an app comes with its data and settings. Stop the Waydroid session first."; style: MaterialTypography.body_medium;
+            MaterialText { width: root.waydroid-content-w; wrap: word-wrap; text: "Apps installed in Waydroid: an app comes with its data and settings. Stop the Waydroid session first."; style: MaterialTypography.body_medium;
                            color: MaterialPalette.on_surface_variant; }
             if Backend.waydroid-apps.length == 0 && !Backend.waydroid-running : MaterialText { text: "No apps found in Waydroid."; style: MaterialTypography.body_medium;
                                                                                               color: MaterialPalette.on_surface_variant; }
-            ScrollView {
+            apps-scroll := ScrollView {
                 min-height: 200px;  // the dialog sizes to its minimum: the list needs one
                 VerticalLayout {
-                    spacing: MaterialStyleMetrics.spacing_8;  // a little air between the apps
+                        spacing: MaterialStyleMetrics.spacing_8;  // a little air between the apps
                     for app in Backend.waydroid-apps : HorizontalLayout {
+                        width: root.waydroid-content-w;  // every row is the dialog's width: the buttons line up and the text elides
                         spacing: MaterialStyleMetrics.spacing_12;
                         alignment: center;
                         Rectangle {  // the icon's slot, always: rows with and without one line up
@@ -298,7 +301,7 @@ export component AppWindow inherits MaterialWindow {
                 // the log grows downward and the newest lines matter: follow its end (scrolling up
                 // to older lines stays until the next line arrives)
                 changed content_height => { self.content_y = -max(0px, self.content_height - self.height); }
-                MaterialText { max-width: 420px; wrap: word-wrap; text: Backend.waydroid-output; style: MaterialTypography.body_small;
+                MaterialText { width: root.waydroid-content-w; wrap: word-wrap; text: Backend.waydroid-output; style: MaterialTypography.body_small;
                                color: MaterialPalette.on_surface_variant; }
             }
         }

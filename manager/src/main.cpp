@@ -497,10 +497,15 @@ public:
                       if (row.empty()) continue;
                       WaydroidEntry e;
                       e.package = slint::SharedString(row[0]);
-                      e.label = slint::SharedString(row[0]);  // until its APK is read
+                      e.label = slint::SharedString(row.size() > 3 && !row[3].empty() ? row[3] : row[0]);
                       e.has_data = row.size() > 1 && row[1] == "has data";
+                      bool haveIcon = false;
+                      if (row.size() > 4 && !row[4].empty() && access(row[4].c_str(), R_OK) == 0) {  // Waydroid's own extracted icon
+                          e.icon = slint::Image::load_from_path(slint::SharedString(row[4]));
+                          haveIcon = true;
+                      }
                       if (auto known = waydroidMeta.find(row[0]); known != waydroidMeta.end()) { e.label = known->second.first; e.icon = known->second.second; }
-                      else if (row.size() > 2 && !row[2].empty()) todo.push_back({index, row[0], row[2]});
+                      else if (!haveIcon && row.size() > 2 && !row[2].empty()) todo.push_back({index, row[0], row[2]});
                       model->push_back(e);
                       index++;
                   }
