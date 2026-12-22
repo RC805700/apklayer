@@ -325,17 +325,22 @@ def test_monitors():
     def setup(env):
         for args in (["--setmonitor", "M1", "640/80x800/100+0+0", "none"], ["--setmonitor", "M2", "960/80x800/100+640+0", "none"]):
             subprocess.run(["xrandr", "-display", env["DISPLAY"]] + args, env=env, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # per-monitor scale, the user-facing source (xrandr --listmonitors names): M1 150 %, M2 100 %
+        cfg = os.path.join(env["XDG_CONFIG_HOME"], "apklayer")
+        os.makedirs(cfg, exist_ok=True)
+        with open(os.path.join(cfg, "x11-monitors.conf"), "w") as f:
+            f.write("# virtual monitors\nM1=150\nM2=100\n")
     sh = Shell(free_display(), size="1600x800", pre_shell=setup)
     try:
         c = sh.client("m.app")
         c.send(15, struct.pack("<iii", 1, 1, 0))
         c.send(2, struct.pack("<iii", 1, 200, 200) + b"\0MonWin")
         v = cfg10(c.wait(107))
-        assert v[7:9] == (640, 800) and v[4] == 200, ("the window is on the first monitor (640x800, 5in panel ~200 dpi)", v)
+        assert v[7:9] == (640, 800) and v[1:6] == (133, 133, 150, 200, 60), ("M1: 640x800 handheld panel ~200 dpi, at 150% scale: logical 133x133, dpi 200, nav 60 px", v)
         rc, msgs = c.test_input(10, 1, window=b"m.app")
         cf = [cfg10((t, d)) for t, d in msgs if t == 107 and len(d) >= 40]
-        assert rc == 0 and cf and cf[-1][7:9] == (960, 800) and cf[-1][4] == 240 and cf[-1][5] == 72, ("TEST_OUTPUT 1: second monitor 960x800, 248 dpi -> bucket 240", rc, cf)
-        print("  per-monitor output size and density OK")
+        assert rc == 0 and cf and cf[-1][7:9] == (960, 800) and cf[-1][1:6] == (200, 200, 100, 240, 72), ("TEST_OUTPUT 1: M2 960x800 at 100% scale (density 240 from its mm), logical 200x200, nav 72 px", rc, cf)
+        print("  per-monitor output size, density and scale (x11-monitors.conf) OK")
     finally:
         sh.stop()
 

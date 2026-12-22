@@ -70,7 +70,7 @@ void window_output_px(const struct window *w, int lw, int lh, int *ow, int *oh)
     *oh = (lh * scale + 99) / 100;
 }
 
-int window_scale(const struct window *w) { return w && w->pref_scale > 0 ? w->pref_scale : (output_scale > 0 ? output_scale : 100); }
+int window_scale(const struct window *w) { return w && w->pref_scale > 0 ? w->pref_scale : window_monitor_scale(w); }
 
 /* The largest output's physical size, APKLAYER_OUTPUT_MM=<w>x<h> (a phone simulated on a desktop, tests). */
 static void x11_output_mm(int *w, int *h)
@@ -484,10 +484,12 @@ void window_create(struct client *c, int id, int width, int height, const char *
     w->mobile = w->mode == WM_MOBILE || (w->mode == WM_AUTO && x11_display_mobile());
     w->navbar_pref = c->navbar_pref;
     w->dark = c->dark;
+    w->pref_scale = 0;
+    w->test_out_idx = -1;
     /* A floating desktop window opens fitted to 85% of the work area, as Wayland's fit_size: the
      * 720x1280 display a phone app asks for is taller than a monitor (mobile style is maximized). */
     if (!w->mobile) {
-        int scale = output_scale > 0 ? output_scale : 100;
+        int scale = window_scale(w);
         int lw = iw * 100 / scale, lh = ih * 100 / scale;
         int aw = output_w * 100 / scale, ah = output_h * 100 / scale - 32;
         int maxw = aw * 85 / 100, maxh = ah * 85 / 100;
@@ -502,8 +504,6 @@ void window_create(struct client *c, int id, int width, int height, const char *
     w->client_w = w->w; w->client_h = w->h;
     w->shown_lw = w->w;
     w->scale = 100;
-    w->pref_scale = 0;
-    w->test_out_idx = -1;
     w->out_idx = -1;
     w->shm_fd = -1;
     w->nav.fd = -1;

@@ -236,6 +236,7 @@ void x11_monitors_reload(void);
 int window_monitor_index(const struct window *w);
 int window_test_output(struct window *w, int index);
 int window_output_dims(const struct window *w, int *ow, int *oh, int *omw, int *omh);
+int window_monitor_scale(const struct window *w);
 int window_dpi(const struct window *w);
 int x11_density_dims(int ow, int oh, int mw, int mh, int scale);
 xcb_pixmap_t window_splash_pixmap(struct window *w, int width, int height);
