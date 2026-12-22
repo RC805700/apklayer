@@ -131,6 +131,16 @@ int shellPid(const Layout& l) {
     return ok ? peer.pid : 0;
 }
 
+// Whether the shell at pid runs the binary installed now (the same file: device and inode). An install replaces the shell file, but the
+// session's shell outlives the instances (newSession: `stop` never ends it), so a launch after an update would otherwise talk to the old
+// shell while its app JVMs come from the new runtime. True when either cannot be stat'ed (not ours to judge).
+static bool shellBinaryCurrent(int pid, const std::string& binary) {
+    struct stat running{}, installed{};
+    if (stat(("/proc/" + std::to_string(pid) + "/exe").c_str(), &running) != 0) return true;
+    if (stat(binary.c_str(), &installed) != 0) return true;
+    return running.st_dev == installed.st_dev && running.st_ino == installed.st_ino;
+}
+
 // The session's window shell serves every instance of the session (their runtime directories under it): it ends with the last stack, so stopping
 // or removing one instance leaves the others' windows alone. A stack counts only by the pid it recorded in its runtime directory here: any command
 // makes an instance's runtime directory, so one there can belong to an instance whose stack runs with another runtime directory (and shell).
@@ -229,7 +239,14 @@ bool ensureShell(const Layout& l, const Instance& inst, const NativeEnv& env) {
     int lock = open(join(l.runtimeHome, "apklayer/shell.lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     flock(lock, LOCK_EX);
     bool ok = true;
-    if (shellPid(l) == 0) {
+    int shell = shellPid(l);
+    if (shell != 0 && !shellBinaryCurrent(shell, l.shellBinary())) {
+        // the shell binary was updated since this shell started: end it so this launch starts the new binary (and its windows' apps a shell they match)
+        fprintf(stderr, "apklayer: restarting the window shell (its binary was updated)\n");
+        terminate(shell);
+        shell = shellPid(l);
+    }
+    if (shell == 0) {
         unlink(l.shellSocket().c_str());
         Spawn shell;
         shell.env = env.env;
