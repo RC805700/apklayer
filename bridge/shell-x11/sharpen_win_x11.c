@@ -20,10 +20,6 @@
 
 #define OUT_SLOTS 16  /* SLOTS in sharpen.c (apklayer patch: 8 before frame generation, 12 before it drew ahead) */
 #define DRM_FORMAT_XRGB8888 0x34325258u
-#define DRM_FORMAT_ABGR8888 0x34324241u
-#define DRM_FORMAT_XBGR8888 0x34324258u
-/* Android's RGBA_8888/RGBX_8888 dmabufs are R,G,B in memory; X11's DRI3 pixmap format is B,G,R. */
-static int needs_channel_swap(uint32_t fourcc) { return fourcc == DRM_FORMAT_ABGR8888 || fourcc == DRM_FORMAT_XBGR8888; }
 enum { S_NONE, S_PREPARING, S_READY, S_OFF };
 
 struct kept {  /* one app buffer's dmabuf, until the pass can import it */
@@ -37,7 +33,6 @@ struct swin {
     struct sharpen *s;
     struct kept kept[DBUF_MAX];
     int w[DBUF_MAX], h[DBUF_MAX];  /* the app's buffers' sizes, once imported */
-    uint32_t fourcc[DBUF_MAX];     /* and their format (kept is cleared on import) */
     int state;
     pthread_t thread;
     int thread_done, thread_rc;
@@ -329,8 +324,7 @@ static void job_done(struct window *w, struct swin *sw)
 
 void sharpen_win_import(struct window *w, int buf, const int32_t *m, const int *fds, int nfds)
 {
-    /* The output is handed on as DRI3 pixmaps: also needed when the render filter is off, for a 1:1 R/B channel swap of Android's RGBA_8888. */
-    if ((!(w->filter || fgwin_want(w)) && !needs_channel_swap((uint32_t)m[2])) || !have_dri3 || nfds < 1 || buf < 0 || buf >= DBUF_MAX) return;
+    if (!(w->filter || fgwin_want(w)) || !have_dri3 || nfds < 1 || buf < 0 || buf >= DBUF_MAX) return;  /* the output is handed on as DRI3 pixmaps */
     struct swin *sw = w->sharp;
     if (!sw) {
         sw = w->sharp = calloc(1, sizeof *sw);
@@ -351,7 +345,6 @@ void sharpen_win_import(struct window *w, int buf, const int32_t *m, const int *
     struct kept *k = &sw->kept[buf];
     kept_close(k);
     k->valid = 1; k->n = nfds > 4 ? 4 : nfds; k->w = m[3]; k->h = m[4]; k->fourcc = (uint32_t)m[2];
-    sw->fourcc[buf] = k->fourcc;
     k->modifier = ((uint64_t)(uint32_t)m[7] << 32) | (uint32_t)m[6];
     for (int i = 0; i < k->n; i++) { k->fd[i] = dup(fds[i]); k->stride[i] = (uint32_t)m[8 + i]; k->offset[i] = (uint32_t)m[12 + i]; }
     if (sw->state == S_READY && import_kept(sw, buf) < 0) {
@@ -507,43 +500,22 @@ int sharpen_win_show(struct window *w, int buf)
         sw->queued = buf;
         return 1;
     }
-    int swap = sw && buf >= 0 && buf < DBUF_MAX && !(w->filter || fgwin_want(w)) && needs_channel_swap(sw->fourcc[buf]);
-    if ((w->filter || fgwin_want(w) || swap) && sw && sw->state == S_NONE && !w->turn && buf >= 0 && buf < DBUF_MAX && sw->kept[buf].valid) {
+    if ((w->filter || fgwin_want(w)) && sw && sw->state == S_NONE && !w->turn && buf >= 0 && buf < DBUF_MAX && sw->kept[buf].valid) {
         int lw = w->cfg_w > 0 ? w->cfg_w : w->w, lh = w->cfg_h > 0 ? w->cfg_h : w->h, ow, oh;
         window_output_px(w, lw, lh, &ow, &oh);
-        /* frame generation needs the pass's GLES instance also where nothing is resampled (the app's own pixels, or the filter off; apklayer patch).
-         * X11 needs it for a 1:1 channel swap of Android's RGBA_8888 buffers too. */
-        if (ow > 0 && oh > 0 && (swap || !sharpen_win_own_pixels(w, sw->kept[buf].w, sw->kept[buf].h, ow, oh) || fgwin_want(w))) prepare_start(sw, buf);
+        /* frame generation needs the pass's GLES instance also where nothing is resampled (the app's own pixels, or the filter off; apklayer patch) */
+        if (ow > 0 && oh > 0 && (!sharpen_win_own_pixels(w, sw->kept[buf].w, sw->kept[buf].h, ow, oh) || fgwin_want(w))) prepare_start(sw, buf);
     }
-    if ((w->filter || swap) && sw && sw->state == S_PREPARING && !w->turn && w->plain_buf >= 0 && buf >= 0 && buf < DBUF_MAX && sw->kept[buf].valid) {
+    if (w->filter && sw && sw->state == S_PREPARING && !w->turn && w->plain_buf >= 0 && buf >= 0 && buf < DBUF_MAX && sw->kept[buf].valid) {
         /* the helper is still starting the pass and the window already shows something: only the newest frame waits (the others go back at once), so the
          * compositor never holds a pile of the app's buffers (the sink wedges at seven acquired). It is drawn through the pass when that is ready. */
         int lw = w->cfg_w > 0 ? w->cfg_w : w->w, lh = w->cfg_h > 0 ? w->cfg_h : w->h, ow, oh;
         window_output_px(w, lw, lh, &ow, &oh);
-        if (ow > 0 && oh > 0 && (swap || !sharpen_win_own_pixels(w, sw->kept[buf].w, sw->kept[buf].h, ow, oh))) {
+        if (ow > 0 && oh > 0 && !sharpen_win_own_pixels(w, sw->kept[buf].w, sw->kept[buf].h, ow, oh)) {
             if (sw->pending >= 0 && sw->pending != buf) give_back(w, sw->pending, "replaced while the pass starts");
             sw->pending = buf;
             return 1;
         }
-    }
-    if (swap && sw && sw->state == S_READY && !w->turn && sw->w[buf] > 0) {
-        /* X11 colour conversion on the GPU: a single tap into an XRGB8888 slot, still zero-copy through DRI3/Present. */
-        int slot = -1, fresh = 0, fence = -1, ow = sw->w[buf], oh = sw->h[buf];
-        int rc = sharpen_copy_async(sw->s, buf, ow, oh, &slot, &fresh, &fence);
-        if (rc == -2) { if (sw->pending != buf) sw->pending_ms = now_ms(); sw->pending = buf; return 1; }
-        if (rc < 0) {
-            static int said_swap_fail;
-            if (!said_swap_fail++) fprintf(stderr, "[shell] %s: channel swap: GPU copy failed\n", w->title);
-            return 0;
-        }
-        if (fence >= 0) {
-            sw->fence_fd = fence; sw->f_buf = buf; sw->f_slot = slot; sw->f_fresh = fresh; sw->f_ow = ow; sw->f_oh = oh;
-            sw->f_keep = sw->keep; sw->f_dead = 0; sw->f_ms = now_ms();
-            ep_ctl(EPOLL_CTL_ADD, fence);
-            return 1;
-        }
-        commit_slot(w, sw, buf, slot, fresh, ow, oh, sw->keep);
-        return 1;
     }
     if (!w->filter || !sw || sw->state != S_READY || w->turn || buf < 0 || buf >= DBUF_MAX || sw->w[buf] <= 0) {
         if (w->filter && sw && sw->state == S_READY && !sw->said_skip++)
