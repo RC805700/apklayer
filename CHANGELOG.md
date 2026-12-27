@@ -1,3 +1,7 @@
+## 2026-12-27: Droid-ify APK validation on the host JDK
+- Droid-ify's "Update" stayed at 9.5 MB / 9.5 MB: `ReleaseFileValidator.validate` -> `PackageManager.getPackageArchiveInfo` crashed with `IllegalAccessError: failed to access class java.nio.DirectByteBuffer` from `android.util.apk.MemoryMappedFileDataSource` (AOSP constructs the package-private JDK class from another package; `--add-opens` does not fix bytecode access).
+- Added `runtime/patches/android/util/apk/MemoryMappedFileDataSource.java`, reading the same bytes through the descriptor into a heap `ByteBuffer`, and put it into `framework-patched.jar` so the instrumented framework jar carries it. Live: Update all now validates and downloads without FATAL.
+
 ## 2026-12-27: local prebuilts brought level with runtime 0.5.28
 - The local `apklayer-prebuilts` checkout moved from 0599739 (0.5.21 libraries, six stale x86_64 libs against the merged lock) to the upstream pin 48590d32 that `nix/prebuilts.nix` already named; old checkout kept at `tmp/opencode/apklayer-prebuilts-0599739`.
 - `tools/check-prebuilts.sh ../apklayer-prebuilts` is clean for both x86_64 and x86_64_v3; Meson rebuilt and installed the runtime jars/JDK image/android-root against the new common prebuilts. UiBench launched on the native X11 shell under mwm with `runtime 0.5.28` and stopped cleanly.
