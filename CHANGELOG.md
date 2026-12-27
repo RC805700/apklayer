@@ -1,8 +1,3 @@
-## 2026-12-27: X11 shell: fix red/blue swap on Android dmabuf frames
-- DRI3 `PixmapFromBuffers` has no fourcc argument: X11 derives depth 24/bpp 32 as XRGB8888 (B,G,R in memory), while Android's RGBA_8888/RGBX_8888 dmabufs are ABGR8888/XBGR8888 (R,G,B in memory), so importing them directly swapped red and blue in every app (e.g. Ajax PRO's blue maintenance banner appeared orange, its red offline chip blue).
-- `bridge/shell-x11/present.c`: only take the zero-copy DRI3 path for fourccs whose memory order matches X11 (`XRGB8888`/`ARGB8888`, which the render filter outputs); copy other 8888 dmabufs through `copy_dmabuf`, which swaps R and B. `copy_dmabuf` now repacks rows to `width * 4` before `PutImage` instead of assuming the dmabuf's aligned stride is packed.
-- Live on the Deck: Ajax PRO's banner is blue and offline chip red again, matching the phone; Droid-ify colours normal.
-
 ## 2026-12-27: Droid-ify APK validation and install on the host JDK
 - Droid-ify's "Update" downloaded the APK (byte-exact sha256) and then showed nothing, or died with `IllegalAccessError: failed to access class java.nio.DirectByteBuffer` from `android.util.apk.MemoryMappedFileDataSource`.
 - Two host-runtime faults: AOSP's `MemoryMappedFileDataSource` constructs the package-private JDK `java.nio.DirectByteBuffer` from another package (illegal bytecode access, not fixable with `--add-opens`), and Robolectric's `ShadowSigningInfo.getApkContentsSigners()` returns its unset `signatures` field for real `SigningInfo` objects, so apps reading `PackageInfo.signingInfo` saw no cert and Droid-ify reported "Invalid signature" even for valid APKs.

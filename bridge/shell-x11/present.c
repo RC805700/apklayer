@@ -218,41 +218,24 @@ static xcb_pixmap_t import_dri3(struct window *w, const int32_t *m, const int *f
     return p;
 }
 
-/* DRI3 PixmapFromBuffers has no fourcc argument: the X server picks the buffer's format from
- * depth/bpp (24/32 -> XRGB8888, B,G,R in memory). Android's RGBA_8888/RGBX_8888 dmabufs are
- * ABGR8888/XBGR8888 (R,G,B in memory), so importing them directly swaps red and blue. Only
- * the formats whose memory order already matches X11 can take the zero-copy DRI3 path. */
-static int dri3_format_ok(uint32_t fourcc)
-{
-    return fourcc == DRM_FORMAT_XRGB8888 || fourcc == DRM_FORMAT_ARGB8888;
-}
-
 /* Linear single-plane 8888 dmabuf: copy it into an XImage pixmap. Works on Xvfb and on
- * servers without a usable DRI3 import (a modifier/non-GPU buffer), and swaps R/B for
- * Android's RGBA_8888 buffers. */
+ * servers without a usable DRI3 import (a modifier/non-GPU buffer). */
 static xcb_pixmap_t copy_dmabuf(struct window *w, const int32_t *m, const int *fds, int nfds)
 {
     uint32_t fourcc = (uint32_t)m[2];
     int swap = fourcc == DRM_FORMAT_ABGR8888 || fourcc == DRM_FORMAT_XBGR8888;   /* R,B in memory order: X wants B,G,R */
     if (nfds < 1 || (fourcc != DRM_FORMAT_XRGB8888 && fourcc != DRM_FORMAT_ARGB8888 && !swap)) { if (debug_input) fprintf(stderr, "[x11-shell] copy: format %x nfds %d\n", m[2], nfds); return 0; }
     uint32_t stride = m[8], h = m[4], wpx = m[3];
-    size_t row = (size_t)wpx * 4;
-    if (!stride || !h || !wpx || stride > 65536 || stride < row || h > 65535 || wpx > 65535) return 0;
-    size_t mapped = (size_t)stride * h, bytes = row * h;
-    void *src = mmap(NULL, mapped, PROT_READ, MAP_SHARED, fds[0], 0);
-    if (src == MAP_FAILED) { if (debug_input) fprintf(stderr, "[x11-shell] copy: mmap %zu bytes of fd %d: %s\n", mapped, fds[0], strerror(errno)); return 0; }
+    if (!stride || !h || !wpx || stride > 65536) return 0;
+    size_t bytes = (size_t)stride * h;
+    void *src = mmap(NULL, bytes, PROT_READ, MAP_SHARED, fds[0], 0);
+    if (src == MAP_FAILED) { if (debug_input) fprintf(stderr, "[x11-shell] copy: mmap %zu bytes of fd %d: %s\n", bytes, fds[0], strerror(errno)); return 0; }
     uint8_t *dst = malloc(bytes);
-    if (!dst) { munmap(src, mapped); return 0; }
-    /* PutImage takes packed rows, while GBM dmabufs have an aligned stride: repack row by row,
-     * swapping R and B for Android's RGBA_8888 (the same pixels as 24-bit X B,G,R). */
-    for (uint32_t y = 0; y < h; y++) {
-        const uint8_t *s = (const uint8_t *)src + (size_t)y * stride;
-        uint8_t *d = dst + (size_t)y * row;
-        if (swap) for (size_t x = 0; x < wpx; x++, s += 4, d += 4) {
-            d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; d[3] = 0;
-        } else memcpy(d, s, row);
-    }
-    munmap(src, mapped);
+    if (!dst) { munmap(src, bytes); return 0; }
+    memcpy(dst, src, bytes);
+    munmap(src, bytes);
+    if (swap)   /* the same pixels as 24-bit X B,G,R: swap the R and B bytes, drop alpha */
+        for (size_t i = 0; i + 3 < bytes; i += 4) { uint8_t r = dst[i]; dst[i] = dst[i + 2]; dst[i + 2] = r; dst[i + 3] = 0; }
     xcb_pixmap_t p = xcb_generate_id(xc);
     xcb_create_pixmap(xc, 24, p, w->xwin, wpx, h);
     xcb_image_t *img = xcb_image_create(wpx, h, XCB_IMAGE_FORMAT_Z_PIXMAP, 32, 24, 32, 32,
@@ -292,7 +275,7 @@ void window_dmabuf_frame(struct window *w, const int32_t *m, const int *fds, int
     sharpen_win_new_frame(w, buf);
     if (nfds > 0) {
         xcb_pixmap_t p = 0;
-        if (have_dri3 && dri3_format_ok((uint32_t)m[2])) p = import_dri3(w, m, fds, nfds);
+        if (have_dri3) p = import_dri3(w, m, fds, nfds);
         if (!p) p = copy_dmabuf(w, m, fds, nfds);
         if (getenv("APKLAYER_DEBUG_INPUT")) fprintf(stderr, "[x11-shell] dmabuf %d: %dx%d fourcc %x mod %llx -> pixmap %u\n",
             buf, m[3], m[4], m[2], (unsigned long long)(((uint64_t)(uint32_t)m[7] << 32) | (uint32_t)m[6]), p);
@@ -344,7 +327,7 @@ void window_gralloc_frame(struct window *w, const int32_t *m, uint32_t len, cons
     if (have) {
         d[1] = buf; d[2] = (int32_t)fourcc; d[3] = m[2]; d[4] = m[3]; d[5] = 1;
         d[8] = m[4] * bpp;   /* gralloc strides in pixels, dmabuf ones in bytes */
-        xcb_pixmap_t p = have_dri3 && dri3_format_ok(fourcc) ? import_dri3(w, d, fds, nfds) : 0;
+        xcb_pixmap_t p = have_dri3 ? import_dri3(w, d, fds, nfds) : 0;
         if (!p) p = copy_dmabuf(w, d, fds, nfds);
         if (getenv("APKLAYER_DEBUG_INPUT"))
             fprintf(stderr, "[x11-shell] gralloc %d: %dx%d stride %d format %d -> pixmap %u\n",
