@@ -9,6 +9,22 @@ long long now_ms(void)
     return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+/* The window the left button went down on: an app's global drag (MSG_DRAG_OUT) starts from it,
+ * and the X server's implicit grab keeps sending the held pointer's motion and release there. */
+static struct window *press_win;
+
+struct window *pointer_drag_origin(struct client *c)
+{
+    return press_win && press_win->client && W_TARGET(press_win) == c ? press_win : NULL;
+}
+
+void pointer_drag_taken(void) { press_win = NULL; }
+
+void pointer_forget_window(struct window *w)
+{
+    if (press_win == w) press_win = NULL;
+}
+
 /* EWMH _NET_WM_MOVERESIZE: the window manager moves or resizes the window (edges, Alt+drag). */
 static void moveresize(struct window *w, int x_root, int y_root, int direction, uint32_t button)
 {
@@ -86,6 +102,10 @@ static void button_event(struct window *w, xcb_button_press_event_t *e, int down
         if (dir >= 0) { moveresize(w, e->root_x, e->root_y, dir, b); return; }
         if (kb_core_meta(e->state) & 2) { moveresize(w, e->root_x, e->root_y, 8, b); return; }   /* Alt+drag moves */
     }
+    if (b == 1) {
+        if (down) press_win = w;
+        else if (press_win == w) press_win = NULL;
+    }
     send_input(w, b == 3 ? EV_SECONDARY : down ? EV_DOWN : EV_UP, lx, ly);
     if (down) { pointer_focus = w; keyboard_focus = w; last_input_serial++; }
 }
@@ -98,6 +118,35 @@ void input_init(void)
 void input_events(xcb_generic_event_t *ev)
 {
     uint8_t type = ev->response_type & 0x7f;
+    /* An app drag is out on the desktop: the shell owns the held pointer (XDND source, dnd.c). */
+    if (dnd_source_active()) {
+        if (type == XCB_MOTION_NOTIFY) {
+            xcb_motion_notify_event_t *e = (void *)ev;
+            dnd_source_motion(e->root_x, e->root_y);
+            return;
+        }
+        if (type == XCB_BUTTON_RELEASE) {
+            xcb_button_press_event_t *e = (void *)ev;
+            if (e->detail == 1) {
+                pointer_drag_taken();
+                dnd_source_release(e->root_x, e->root_y);
+            }
+            return;
+        }
+        if (type == XCB_BUTTON_PRESS) return;
+        if (type == XCB_ENTER_NOTIFY) {
+            xcb_enter_notify_event_t *e = (void *)ev;
+            struct window *w = window_for_window(e->event);
+            if (w) pointer_focus = w;
+            return;
+        }
+        if (type == XCB_LEAVE_NOTIFY) {
+            xcb_leave_notify_event_t *e = (void *)ev;
+            struct window *w = window_for_window(e->event);
+            if (w && pointer_focus == w) pointer_focus = NULL;
+            return;
+        }
+    }
     if (type == XCB_KEY_PRESS || type == XCB_KEY_RELEASE) {
         xcb_key_press_event_t *e = (void *)ev;
         struct window *w = window_for_window(e->event);

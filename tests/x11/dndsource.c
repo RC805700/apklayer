@@ -19,6 +19,7 @@ int main(int argc, char **argv) {
     xcb_create_window(c, 0, w, s->root, 0, 0, 1, 1, 0, XCB_WINDOW_CLASS_INPUT_ONLY, XCB_COPY_FROM_PARENT, 0, NULL);
     xcb_atom_t xdnd_enter = intern(c, "XdndEnter"), xdnd_pos = intern(c, "XdndPosition"), xdnd_drop = intern(c, "XdndDrop");
     xcb_atom_t xdnd_sel = intern(c, "XdndSelection"), xdnd_copy = intern(c, "XdndActionCopy");
+    xcb_atom_t xdnd_leave = intern(c, "XdndLeave");
     xcb_atom_t type, utf8 = intern(c, "UTF8_STRING"), html = intern(c, "text/html"), png = intern(c, "image/png"), uri = intern(c, "text/uri-list");
     char data[4096]; size_t len = 0;
     if (!strcmp(kind, "uri")) { type = uri; len = (size_t)snprintf(data, sizeof data, "file://%s\r\n", val); }
@@ -38,6 +39,22 @@ int main(int argc, char **argv) {
     int rx = s->width_in_pixels / 2 + 10, ry = s->height_in_pixels / 2 + 20;
     ev.data.data32[0] = w; ev.data.data32[2] = ((uint32_t)rx << 16) | (uint32_t)ry; ev.data.data32[3] = XCB_CURRENT_TIME; ev.data.data32[4] = xdnd_copy;
     xcb_send_event(c, 0, target, XCB_EVENT_MASK_NO_EVENT, (const char *)&ev);
+    if (!strcmp(kind, "hover")) {  /* stay over the target: Enter, Position, a moved Position, Leave; no drop */
+        xcb_flush(c);
+        usleep(250000);
+        ev.data.data32[2] = ((uint32_t)(rx + 15) << 16) | (uint32_t)(ry + 10);
+        xcb_send_event(c, 0, target, XCB_EVENT_MASK_NO_EVENT, (const char *)&ev);
+        xcb_flush(c);
+        usleep(250000);
+        memset(&ev, 0, sizeof ev);
+        ev.response_type = XCB_CLIENT_MESSAGE; ev.format = 32;
+        ev.window = target; ev.type = xdnd_leave; ev.data.data32[0] = w;
+        xcb_send_event(c, 0, target, XCB_EVENT_MASK_NO_EVENT, (const char *)&ev);
+        xcb_flush(c);
+        usleep(150000);
+        xcb_disconnect(c);
+        return 0;
+    }
     memset(&ev, 0, sizeof ev);
     ev.response_type = XCB_CLIENT_MESSAGE; ev.format = 32;
     ev.window = target; ev.type = xdnd_drop;

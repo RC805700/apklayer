@@ -50,14 +50,3 @@ void activate_message(struct client *c, const uint8_t *p, uint32_t len)
     }
 }
 
-/* Drag out of an app to the desktop is not implemented in the X11 shell yet. */
-void clipboard_drag_out(struct client *c, const uint8_t *p, uint32_t len)
-{
-    (void)c; (void)p; (void)len;
-}
-
-void dragicon_set(const uint8_t *p, uint32_t len)
-{
-    (void)p; (void)len;
-}
-

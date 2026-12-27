@@ -190,6 +190,7 @@ static void window_event(xcb_generic_event_t *ev)
         }
         if (w) keymap_overlay_follow(w);   /* the editor's overlay sits over the window's content */
     } else if (type == XCB_EXPOSE) {
+        if (dragicon_event(ev)) return;
         keymap_overlay_event(ev);
         /* the last of an Expose series: the window's content was lost (first map, a WM
          * reparent/resize) - the shm frame the app sent once is shown again */

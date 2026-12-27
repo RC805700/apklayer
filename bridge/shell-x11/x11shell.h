@@ -76,6 +76,15 @@ enum { TEST_FOCUS, TEST_KEY, TEST_POINTER, TEST_TOUCH, TEST_TEXT, TEST_RESIZE, T
 #define IME_FDS 4               /* the Maliit D-Bus main context */
 #define GAMEPAD_FDS 9           /* the inotify watch and up to eight pads (bridge/shell/gamepad.c) */
 
+/* One clip body (text, HTML, image bytes, text/uri-list): the clipboard offer and an app drag's export. */
+struct clip_part { uint8_t *data; size_t len; };
+struct clip_offer {
+    struct clip_part text, html, image, uris;
+    char image_mime[64];
+    xcb_atom_t image_atom;
+    char *files_dir;            /* files-* directory of the clip directory, removed with the offer */
+};
+
 struct client {
     int fd, pid;
     int stalled;
@@ -382,12 +391,27 @@ enum { K_TEXT = 0, K_HTML = 1, K_IMAGE = 2, K_URIS = 3, K_N = 4 };
 void dnd_init(void);
 int dnd_event(xcb_generic_event_t *ev);
 void dnd_init_window(xcb_window_t xwin);
+/* app -> desktop XDND source (dnd.c): drag starts from an app window with the pointer held */
+int dnd_source_active(void);
+int dnd_source_start(struct client *c, struct window *origin, struct clip_offer *offer);
+void dnd_source_motion(int root_x, int root_y);
+void dnd_source_release(int root_x, int root_y);
+void dnd_source_client_drop(struct client *c);
+void dnd_source_window_gone(struct window *w);
+void pointer_forget_window(struct window *w);
+struct window *pointer_drag_origin(struct client *c);
+void pointer_drag_taken(void);
 struct window *window_dialog_owner(const struct client *c);
 void window_set_wm_icon(xcb_window_t xwin, const char *package);
 void clip_send_text(struct client *c, const char *text, size_t len);
 const char *clip_dir(void);
 int clip_new_file(const char *ext, char *path, size_t size);
 void clip_write_file(const char *ext, const void *data, size_t len, char *path, size_t size);
+char *clip_take_file(const char *path, size_t cap, size_t *len);
+void clip_rmdir(const char *dir);
+void clip_offer_clear(struct clip_offer *o);
+void clipboard_set_drag_offer(struct clip_offer *o);
+void clipboard_clear_drag_offer(struct clip_offer *o);
 void clipboard_set(struct client *c, const char *text, size_t len);
 void clipboard_set_rich(struct client *c, const uint8_t *p, size_t len);
 void clipboard_client_drop(struct client *c);
@@ -427,6 +451,11 @@ int ime_inject(struct window *w, const char *text, int preedit);
 void activate_message(struct client *c, const uint8_t *p, uint32_t len);
 void clipboard_drag_out(struct client *c, const uint8_t *p, uint32_t len);
 void dragicon_set(const uint8_t *p, uint32_t len);
+void dragicon_show(int scale);
+void dragicon_move(int root_x, int root_y);
+void dragicon_done(void);
+void dragicon_discard(void);
+int dragicon_event(xcb_generic_event_t *ev);
 void test_input(struct client *c, const uint8_t *p, uint32_t len);
 long long now_ms(void);
 

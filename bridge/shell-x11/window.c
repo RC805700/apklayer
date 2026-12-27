@@ -423,6 +423,8 @@ void window_destroy(struct window *w)
     if (!w->client) return;
     struct client *c = w->client;
     xcb_window_t xwin = w->xwin;
+    dnd_source_window_gone(w);  /* an app drag out of this window ends with it */
+    pointer_forget_window(w);
     xi2_forget_window(w);
     present_forget_window(w);   /* releases the buffers and filter slots of its presents still in flight */
     if (xwin) {

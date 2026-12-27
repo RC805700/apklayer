@@ -1,3 +1,9 @@
+## 2026-12-27: X11 native shell: app drags out, desktop-drag hover, real INCR
+- Native X11 shell (`bridge/shell-x11`): app -> desktop drags (`MSG_DRAG_ICON`/`MSG_DRAG_OUT`) are XDND sources with text, HTML, image, copied files (`text/uri-list`) and a drag shadow shown as an input-transparent override-redirect icon window under the pointer (`dragicon_x11.c`, `dnd.c`); XdndEnter/Position/Status/Drop/Finished and leaving a target (`XdndLeave`) work.
+- Desktop XDND drags over app windows now send `MSG_DRAG` hover updates in the app's pixels (MIME type, `over=0` on leave/drop) before `MSG_DROP`.
+- Outgoing selection INCR is requestor-driven (a chunk per PropertyDelete), fixing large clips and drag payloads over 256 KB; copied app files are validated, read and removed; the drag's files directory is removed on `XdndFinished`.
+- Checked: `tests/x11/native.py` (hover, files/inline text/image/HTML drops, leave-cancel, icon geometry, `tests/x11/xdnddest.c`), a 300 KB image drag over INCR, `tests/x11/shell-smoke.py`, `tests/x11/gralloc-frame.py`.
+
 ## 2026-12-27: Droidian checks: caller's window, WhatsApp install, first touch
 Volla Quintus, 0.5.27.10, a separate instance and data home; input from a uinput touch screen.
 - Back on a screen hello.actcaller opened in hello.acttarget: the target is destroyed and the caller's window is in front.

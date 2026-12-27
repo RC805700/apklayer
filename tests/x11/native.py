@@ -7,12 +7,15 @@ first frame; CONFIGURE (logical size, scale, density, per-window scale, monitor 
 lock (desktop resize, mobile style turn with MSG_CONFIGURE turn and input rotation); per-monitor
 output size and density (RandR 1.5 virtual monitors); rebuffer in place; initial size fitted to
 the work area; TEST_LAYOUT/WHEEL/PEN/SCALE/OUTPUT/SUSPEND; rich
-clipboard (HTML, image, copied files) and PRIMARY fallback; XDND drops; minimized state.
+clipboard (HTML, image, copied files) and PRIMARY fallback; XDND drops, hover (MSG_DRAG) and
+app -> desktop drags (MSG_DRAG_ICON/MSG_DRAG_OUT -> XDND source with files, text and the drag icon);
+minimized state.
 
 Usage: tests/x11/native.py [path-to-apklayer-shell-x11]
-Needs Xvfb, xprop, xwininfo; the clipboard/XDND/WM_STATE helpers need cc and pkg-config (xcb).
+Needs Xvfb, xprop, xwininfo; the clipboard/XDND/WM_STATE helpers need cc and pkg-config (xcb);
+the app drag test also needs xdotool.
 """
-import os, shutil, socket, struct, subprocess, sys, tempfile, time, zlib
+import os, shutil, socket, struct, subprocess, sys, tempfile, threading, time, zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -403,6 +406,23 @@ def test_clipboard_dnd_state():
         tl = struct.unpack("<I", m[1][12:16])[0]; rest = m[1][16+tl:].split(b"\0")
         assert rest[1] == b"image/png" and open(rest[2].decode(), "rb").read().startswith(b"\x89PNG")
         print("  XDND drops (files, text, image) OK")
+        # hover feedback while a desktop drag is over the window: two positions, then leave
+        c.clear()
+        r = subprocess.run([dndsource, sh.display, xid, "hover", "hover text"], env=sh.env, capture_output=True)
+        assert r.returncode == 0, r.stderr
+        drags = []
+        end = time.time() + 2
+        while time.time() < end and not any(struct.unpack("<4i", d[:16])[1] == 0 for t, d in c.seen if t == 132):
+            c.pump(0.05)
+        for t, d in c.seen:
+            if t != 132 or len(d) < 16: continue
+            wid, over, x, y = struct.unpack("<4i", d[:16])
+            drags.append((wid, over, x, y, d[16:].decode()))
+        assert len(drags) >= 3, drags
+        assert drags[0] == (1, 1, 650, 420, "text/plain;charset=utf-8"), drags
+        assert any(x[1] == 1 and (x[2], x[3]) == (665, 430) for x in drags), drags
+        assert drags[-1][:4] == (1, 0, 665, 430) and drags[-1][4] == "text/plain;charset=utf-8", drags
+        print("  XDND hover (MSG_DRAG positions, MIME, over=0 on leave) OK")
         # minimized state via WM_STATE IconicState -> MSG_STATE bit 1
         c.clear()
         subprocess.run([winstate, sh.display, xid, "3"], check=True)
@@ -416,6 +436,164 @@ def test_clipboard_dnd_state():
         sh.stop()
 
 
+def test_app_drag_out():
+    dest = helper("xdnddest")
+    if not dest or not shutil.which("xdotool"):
+        print("  (app drag out test skipped: needs cc/pkg-config xcb and xdotool)")
+        return
+    sh = Shell(free_display())
+    procs = []
+    try:
+        c = sh.client("drag.app")
+        c.send(15, struct.pack("<iii", 1, 1, 0))
+        shm = os.path.join(sh.tmp, "drag.shm")
+        with open(shm, "wb") as f: f.truncate(320 * 240 * 4 * 2)
+        c.send(2, struct.pack("<iii", 1, 320, 240) + (shm + "\0DragWin").encode())
+        c.send(3, struct.pack("<6i", 1, 0, 0, 0, 320, 240))
+        assert cfg10(c.wait(107))[1:3] == (320, 240)
+        c.pump(0.3)
+        clip = os.path.join(sh.rt, "apklayer-clip-%d" % os.getuid())
+        os.makedirs(clip, mode=0o700, exist_ok=True)
+        def clipfile(name, data):
+            p = os.path.join(clip, name)
+            with open(p, "wb") as f: f.write(data)
+            os.chmod(p, 0o600)
+            return p
+        def xdo(*args):
+            subprocess.run(["xdotool"] + [str(a) for a in args], env=sh.env, check=True, capture_output=True)
+        def start_dest(kind):
+            p = subprocess.Popen([dest, sh.display, "600", "100", "300", "200", kind], env=sh.env,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            procs.append(p)
+            lines = []
+            threading.Thread(target=lambda: [lines.append(l.rstrip()) for l in p.stdout], daemon=True).start()
+            end = time.time() + 3
+            while time.time() < end and not any(l.startswith("READY") for l in lines):
+                time.sleep(0.02)
+            assert any(l.startswith("READY") for l in lines), "xdnddest did not start"
+            return p, lines
+        def until(what, cond, timeout=4):
+            end = time.time() + timeout
+            while time.time() < end:
+                c.pump(0.03)
+                if cond(): return
+            assert cond(), what
+        def shell_log():
+            return open(os.path.join(sh.tmp, "shell.log"), errors="replace").read()
+        def accepted(lines, mark):
+            until("XDND target accepted", lambda: any("accept=1" in l for l in lines) and shell_log().count("xdnd status from") > mark)
+        def data_hex(lines):
+            line = [l for l in lines if l.startswith("DATA ")]
+            assert line, lines
+            return bytes.fromhex(line[-1].split("hex=", 1)[1])
+        def app_down_move_out():
+            c.clear()
+            xdo("mousemove", 100, 100)
+            xdo("mousedown", 1)
+            until("pointer down in the app window",
+                  lambda: any(t == 101 and struct.unpack("<4i", d[:16])[1:] == (0, 100, 100) for t, d in c.seen))
+            xdo("mousemove", 360, 60)
+            until("pointer motion outside the app window",
+                  lambda: any(t == 101 and struct.unpack("<4i", d[:16])[1:] == (2, 360, 60) for t, d in c.seen))
+
+        # 1. app drag with the icon, text, HTML, an image and a copied file -> URI list on the desktop
+        p, lines = start_dest("uri")
+        icon = clipfile("out-test.icon", bytes([255, 0, 255, 255]) * 16)
+        html = clipfile("out-test.html", b"<b>drag</b>")
+        img = clipfile("out-test.img", b"\x89PNG\r\n\x1a\nfake-drag")
+        fdir = os.path.join(clip, "files-drag-1")
+        os.mkdir(fdir, 0o700)
+        fpath = os.path.join(fdir, "a note.txt")
+        with open(fpath, "w") as f: f.write("dragged file")
+        app_down_move_out()
+        c.send(62, struct.pack("<4i", 4, 4, 1, 1) + icon.encode() + b"\0")
+        text = b"drag text"
+        c.send(61, struct.pack("<I", len(text)) + text + html.encode() + b"\0" + b"image/png\0" + img.encode() + b"\0" + b"\0" + fdir.encode() + b"\0")
+        until("drag icon prepared and drag started",
+              lambda: "drag icon 4x4" in shell_log() and "drag from app" in shell_log())
+        tree = sh.tree()
+        icon_lines = [l for l in tree.splitlines() if "apklayer-dragicon" in l]
+        assert icon_lines and "4x4" in icon_lines[0], icon_lines or tree
+        mark = shell_log().count("xdnd status from")
+        xdo("mousemove", 700, 200)
+        accepted(lines, mark)
+        icon_lines = [l for l in sh.tree().splitlines() if "apklayer-dragicon" in l]
+        assert icon_lines and "4x4+699+199" in icon_lines[0], "drag icon follows the pointer: %r" % (icon_lines,)
+        xdo("mouseup", 1)
+        until("desktop target received and finished the drop", lambda: any(l == "FINISHED" for l in lines))
+        assert any(l.startswith("ENTER version=5") and "want=1" in l for l in lines), lines
+        got = data_hex(lines)
+        want = ("file://" + os.path.realpath(fpath).replace(" ", "%20") + "\r\n").encode()
+        assert got == want, (got, want)
+        until("the drag's files directory removed after XdndFinished", lambda: not os.path.exists(fdir))
+        until("drag icon gone after the drop", lambda: "apklayer-dragicon" not in sh.tree())
+        assert "drag from app finished (accepted)" in shell_log()
+        p.wait(timeout=3)
+        print("  app drag -> desktop XDND: files URI list, icon follows pointer, Finished OK")
+
+        # 2. inline text only (no icon): text/plain;charset=utf-8 reaches the desktop target
+        p, lines = start_dest("text")
+        app_down_move_out()
+        started = shell_log().count("drag from app (")
+        text = b"hello drag"
+        c.send(61, struct.pack("<I", len(text)) + text + b"\0" * 5)
+        until("text drag started", lambda: shell_log().count("drag from app (") > started)
+        mark = shell_log().count("xdnd status from")
+        xdo("mousemove", 700, 200)
+        accepted(lines, mark)
+        assert not any("apklayer-dragicon" in l for l in sh.tree().splitlines())
+        xdo("mouseup", 1)
+        until("text drop finished", lambda: any(l == "FINISHED" for l in lines))
+        assert any(l.startswith("ENTER version=5") and "want=1" in l for l in lines), lines
+        assert data_hex(lines) == text, data_hex(lines)
+        p.wait(timeout=3)
+        print("  app drag -> desktop XDND: inline text OK")
+
+        # 3. a rich drag's image and HTML are offered and served by their desktop target types
+        for kind, payload in (("image", b"\x89PNG\r\n\x1a\nimage-drag"), ("html", b"<i>html drag</i>")):
+            p, lines = start_dest(kind)
+            app_down_move_out()
+            started = shell_log().count("drag from app (")
+            html = clipfile("out-test-%s.html" % kind, payload if kind == "html" else b"<b>x</b>")
+            img = clipfile("out-test-%s.img" % kind, payload if kind == "image" else b"\x89PNG\r\n\x1a\nx")
+            c.send(61, struct.pack("<I", 4) + b"rich" + html.encode() + b"\0" + b"image/png\0" + img.encode() + b"\0" + b"\0" + b"\0")
+            until("rich drag started", lambda: shell_log().count("drag from app (") > started)
+            mark = shell_log().count("xdnd status from")
+            xdo("mousemove", 700, 200)
+            accepted(lines, mark)
+            xdo("mouseup", 1)
+            until("%s drop finished" % kind, lambda: any(l == "FINISHED" for l in lines))
+            assert any("want=1" in l for l in lines), lines
+            assert any(l.startswith("ENTER version=5 more=1") for l in lines), lines
+            assert data_hex(lines) == payload, (kind, data_hex(lines), payload)
+            p.wait(timeout=3)
+            print("  app drag -> desktop XDND: rich %s OK" % kind)
+
+        # 4. leaving an accepted target cancels without a drop
+        p, lines = start_dest("text")
+        app_down_move_out()
+        started = shell_log().count("drag from app (")
+        c.send(61, struct.pack("<I", 3) + b"abc" + b"\0" * 5)
+        until("cancel drag started", lambda: shell_log().count("drag from app (") > started)
+        mark = shell_log().count("xdnd status from")
+        xdo("mousemove", 700, 200)
+        accepted(lines, mark)
+        xdo("mousemove", 400, 600)   # back over the bare root: Leave, no drop
+        until("target got Leave", lambda: any(l == "LEAVE" for l in lines))
+        xdo("mouseup", 1)
+        until("cancelled drag ended", lambda: "drag from app cancelled" in shell_log())
+        time.sleep(0.2)
+        assert not any(l.startswith("DROP") for l in lines), lines
+        print("  app drag -> desktop: leaving a target sends XdndLeave and no drop OK")
+    finally:
+        subprocess.run(["xdotool", "mouseup", "1"], env=sh.env, capture_output=True)
+        sh.stop()
+        for p in procs:
+            if p.poll() is None: p.terminate()
+            try: p.wait(timeout=2)
+            except Exception: p.kill()
+
+
 def main():
     print("x11 native shell tests:", BIN)
     test_identity_splash()
@@ -423,7 +601,8 @@ def main():
     test_mobile_turn()
     test_monitors()
     test_clipboard_dnd_state()
-    print("OK: x11 native shell (identity/splash, configure/scale/turn, test input, rebuffer, fit, rich clipboard, XDND, state)")
+    test_app_drag_out()
+    print("OK: x11 native shell (identity/splash, configure/scale/turn, test input, rebuffer, fit, rich clipboard, XDND hover/drop, app drag out, state)")
 
 
 if __name__ == "__main__":
