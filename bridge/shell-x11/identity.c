@@ -8,6 +8,14 @@
 struct window *window_dialog_owner(const struct client *c)
 {
     if (strcmp(c->pkg, "apklayer.installer")) return NULL;
+    if (c->dialog_app[0]) {  /* the host names the app that asked (upstream HELLO suffix) */
+        for (int i = 0; i < MAX_WINDOWS; i++) {
+            struct window *w = &windows[i];
+            if (!w->client || !strcmp(w->client->pkg, c->pkg)) continue;
+            if (!strcmp(w->package, c->dialog_app) || !strcmp(w->client->pkg, c->dialog_app)) return w;
+        }
+        return NULL;
+    }
     if (keyboard_focus && keyboard_focus->client && strcmp(keyboard_focus->client->pkg, c->pkg)) return keyboard_focus;
     for (int i = 0; i < MAX_WINDOWS; i++)
         if (windows[i].client && strcmp(windows[i].client->pkg, c->pkg)) return &windows[i];

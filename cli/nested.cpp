@@ -111,9 +111,14 @@ bool startNested(const Layout& l) {
 }
 }  // namespace
 
+static bool nativeX11(const Layout& l) {
+    return l.shellBinary() == join(l.build, "bridge/shell/apklayer-shell-x11");
+}
+
 std::string displayBackend(const Layout& l) {
     static std::string chosen;
     if (!chosen.empty()) return chosen;
+    if (nativeX11(l)) return chosen = "x11";  // bridge/shell-x11: no nested compositor
     std::string want = requested();
     bool wayland = want != "nested" && listening(waylandSocket(l));
     bool x = !getenvOr("DISPLAY", "").empty();
@@ -126,7 +131,7 @@ std::string displayBackend(const Layout& l) {
 }
 
 std::string displayError(const Layout& l) {
-    if (getenv("GAMESCOPE_WAYLAND_DISPLAY") || requested() == "wayland" || getenvOr("DISPLAY", "").empty() || displayBackend(l) != "none" || !findCompositor(l).empty()) return "";
+    if (nativeX11(l) || getenv("GAMESCOPE_WAYLAND_DISPLAY") || requested() == "wayland" || getenvOr("DISPLAY", "").empty() || displayBackend(l) != "none" || !findCompositor(l).empty()) return "";
     return "windows on X11 need 12to11: install it from the AUR, or build it with apklayer's patches/12to11 (docs/X11.md)";
 }
 
@@ -136,6 +141,7 @@ int nestedPid(const Layout& l) {
 }
 
 std::string displayBackendInfo(const Layout& l) {
+    if (nativeX11(l)) return "x11 (native X11 shell), APKLAYER_BACKEND=" + requested();
     std::string b = displayBackend(l);
     std::string sock = b == "nested" ? nestedSocket(l) : waylandSocket(l);
     if (std::string error = displayError(l); !error.empty()) return b + " (" + error + "), APKLAYER_BACKEND=" + requested();

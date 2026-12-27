@@ -528,6 +528,7 @@ void window_create(struct client *c, int id, int width, int height, const char *
     char package[256], wm_title[256];
     if (strcmp(c->pkg, "apklayer.installer") == 0) {
         if (owner && owner->client) snprintf(package, sizeof package, "%s", appinfo_package(owner->title[0] ? owner->title : owner->client->pkg));
+        else if (c->dialog_app[0]) snprintf(package, sizeof package, "%s", c->dialog_app);
         else snprintf(package, sizeof package, "%s", "apklayer");
         snprintf(wm_title, sizeof wm_title, "%s", w->title);
     } else {

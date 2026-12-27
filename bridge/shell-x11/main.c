@@ -1,6 +1,7 @@
 /* apklayer-shell on X11: X connection, extension setup, the socket listener and the
  * single-threaded poll loop. The app<->shell side is ../shell/client.c, unchanged. */
 #include "x11shell.h"
+#include "appinfo.h"
 #include <xcb/xcb_atom.h>
 #include <xcb/dri3.h>
 #include <xcb/present.h>
@@ -383,7 +384,7 @@ int main(int argc, char **argv)
             int cfd = accept4(lfd, NULL, NULL, SOCK_CLOEXEC);
             struct client *c = NULL;
             for (int i = 0; i < MAX_CLIENTS && !c; i++) if (clients[i].fd < 0) c = &clients[i];
-            if (c && cfd >= 0) { memset(c, 0, sizeof *c); c->fd = cfd; }
+            if (c && cfd >= 0) { memset(c, 0, sizeof *c); c->fd = cfd; c->foreign = appinfo_peer_foreign(cfd); }
             else if (cfd >= 0) close(cfd);
         }
         clipboard_dispatch(pfd + 2);
