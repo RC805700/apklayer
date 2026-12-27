@@ -1,3 +1,7 @@
+## 2026-12-27: local prebuilts brought level with runtime 0.5.28
+- The local `apklayer-prebuilts` checkout moved from 0599739 (0.5.21 libraries, six stale x86_64 libs against the merged lock) to the upstream pin 48590d32 that `nix/prebuilts.nix` already named; old checkout kept at `tmp/opencode/apklayer-prebuilts-0599739`.
+- `tools/check-prebuilts.sh ../apklayer-prebuilts` is clean for both x86_64 and x86_64_v3; Meson rebuilt and installed the runtime jars/JDK image/android-root against the new common prebuilts. UiBench launched on the native X11 shell under mwm with `runtime 0.5.28` and stopped cleanly.
+
 ## 2026-12-27: X11 live GPU check: SGSR 1 and frame generation
 - `tests/x11/gpu-filter.py --use-display` runs the native X11 shell on the owner's Xorg/mwm session with real GBM buffers: MSG_PREPARE builds the pass ahead and the window adopts it; SGSR 1 filters 200x150 -> 320x240 through DRI3/Present with buffers released; frame generation runs at least x2, evenly paced and drawn ahead with output slots released. Three consecutive runs passed; `tests/x11/gralloc-frame.py --use-display` also passes.
 - `tests/x11/gbm-frame.c` rotates four buffer indices in DMABUF_FRAME mode so frame generation has distinct app frames to hold and release (reusing one index held it).
