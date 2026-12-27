@@ -10,6 +10,7 @@
 #include <poll.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/sysmacros.h>
 #include <unistd.h>
 #include "x11shell.h"
 #include <xcb/dri3.h>
@@ -59,6 +60,7 @@ struct swin {
  * polled every 2 ms while a job ran, which added 0-2 ms to each filtered commit and to each buffer going back to the app (140-410 wakeups/s on mp100).
  * APKLAYER_SHARPEN_WAKEFD=0: the 2 ms poll as before. */
 static int wake_fd = -1;
+static int ahead_busy_seen;
 
 /* What the main loop polls (sharpen_win_fd): an epoll set of the eventfd and the fences of the frames in flight, so main.c polls one fd. */
 static int ep = -1;
@@ -73,6 +75,14 @@ static void ep_ctl(int op, int fd)
 static void wake_main(void)
 {
     if (wake_fd >= 0) { uint64_t one = 1; if (write(wake_fd, &one, sizeof one) < 0) { /* full (never in practice): the loop is awake anyway */ } }
+}
+
+/* The main loop wakes for the ahead worker's first GL context and for the neural render thread. */
+static void wake_open(void)
+{
+    const char *wenv = getenv("APKLAYER_SHARPEN_WAKEFD");
+    if (wake_fd < 0 && !(wenv && !strcmp(wenv, "0"))) { wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK); ep_ctl(EPOLL_CTL_ADD, wake_fd); }
+    sharpen_main_wake(wake_main);
 }
 
 /* the environment's debug knobs, read once (this runs per frame) */
@@ -173,8 +183,7 @@ static void *render_thread(void *arg)
 static int worker_start(struct swin *sw)
 {
     if (sw->wstarted) return 0;
-    const char *wenv = getenv("APKLAYER_SHARPEN_WAKEFD");
-    if (wake_fd < 0 && !(wenv && !strcmp(wenv, "0"))) { wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK); ep_ctl(EPOLL_CTL_ADD, wake_fd); }
+    wake_open();
     pthread_mutex_init(&sw->wm, NULL);
     pthread_cond_init(&sw->wc, NULL);
     if (pthread_create(&sw->wthread, NULL, render_thread, sw) != 0) return -1;
@@ -324,7 +333,10 @@ void sharpen_win_import(struct window *w, int buf, const int32_t *m, const int *
         sw->pending = -1;
         sw->queued = -1;
         sw->fence_fd = -1;
-        sw->s = sharpen_open();
+        wake_open();
+        sw->s = sharpen_ahead_take();   /* an instance prepared at the app's launch (MSG_PREPARE) */
+        if (sw->s && debug_input) fprintf(stderr, "[shell] %s: render filter: took the prepared instance\n", w->title);
+        else sw->s = sharpen_open();
         if (!sw->s) { sw->state = S_OFF; return; }
         sharpen_accept(sw->s, NULL, 0);  /* no compositor feedback on X11: LINEAR output buffers, which DRI3 always imports */
     }
@@ -412,13 +424,17 @@ void sharpen_win_poll(void)
 /* the poll timeout the main loop needs while a helper runs (ms, -1: none) */
 int sharpen_win_timeout(void)
 {
+    int t = sharpen_ahead_tick();   /* the main thread's first GL use and an ahead instance nobody took */
+    int busy = sharpen_ahead_busy();
+    if (debug_input && ahead_busy_seen && !busy) fprintf(stderr, "[shell] render filter: ahead build done\n");
+    ahead_busy_seen = busy;
     for (int i = 0; i < MAX_WINDOWS; i++)
         if (windows[i].client && windows[i].sharp && ((struct swin *)windows[i].sharp)->wstate != 0 && wake_fd < 0) return 2;  /* a render thread job is in flight: look again soon (with the eventfd it wakes the loop itself) */
     for (int i = 0; i < MAX_WINDOWS; i++)
         if (windows[i].client && ((windows[i].sharp && ((struct swin *)windows[i].sharp)->fence_fd >= 0) || fgwin_timeout(&windows[i]) >= 0)) return 1000;  /* the fence wakes the loop; this is the hung-GPU watchdog (FSR and framegen) */
     for (int i = 0; i < MAX_WINDOWS; i++)
         if (windows[i].client && windows[i].sharp && (((struct swin *)windows[i].sharp)->state == S_PREPARING || ((struct swin *)windows[i].sharp)->pending >= 0)) return 25;
-    return -1;
+    return t;
 }
 
 int sharpen_win_fd(void) { return ep; }
@@ -551,7 +567,39 @@ int sharpen_win_show(struct window *w, int buf)
 }
 
 void sharpen_win_new_frame(struct window *w, int buf) { (void)w; (void)buf; }
-void sharpen_win_ahead(int neural) { (void)neural; }
+
+/* The render node of the compositor's GPU, as --compositor-gpu reports it (cli/gpus.cpp):
+ * APKLAYER_COMPOSITOR_GPU if set, else the first /dev/dri/renderD* node. */
+static dev_t compositor_gpu_dev(void)
+{
+    char path[300] = "";
+    const char *want = getenv("APKLAYER_COMPOSITOR_GPU");
+    if (want && *want) {
+        if (want[0] == '/') snprintf(path, sizeof path, "%s", want);
+        else if (strspn(want, "0123456789") == strlen(want)) snprintf(path, sizeof path, "/dev/dri/renderD%s", want);
+        else snprintf(path, sizeof path, "/dev/dri/by-path/%s-render", want);
+    } else {
+        for (int minor = 128; minor < 256; minor++) {
+            snprintf(path, sizeof path, "/dev/dri/renderD%d", minor);
+            if (access(path, F_OK) == 0) break;
+            path[0] = 0;
+        }
+    }
+    struct stat st;
+    return path[0] && stat(path, &st) == 0 ? st.st_rdev : 0;
+}
+
+/* MSG_PREPARE: an app that uses frame generation starts; prepare the pass on the worker
+ * before its window's first frame (sharpen_ahead.c, as on Wayland). */
+void sharpen_win_ahead(int neural)
+{
+    wake_open();
+    dev_t dev = compositor_gpu_dev();
+    sharpen_ahead(dev ? &dev : NULL, NULL, 0, neural);   /* no compositor dmabuf feedback on X11: LINEAR output */
+    ahead_busy_seen = sharpen_ahead_busy();
+    if (debug_input) fprintf(stderr, "[shell] render filter: preparing ahead (neural %d, dev %u:%u)\n",
+                            neural, dev ? (unsigned)major(dev) : 0, dev ? (unsigned)minor(dev) : 0);
+}
 
 /* X11 has no wl_buffers to drop; output slots are DRI3 pixmaps released by Present. */
 void sharpen_win_trim(struct window *w) { (void)w; }

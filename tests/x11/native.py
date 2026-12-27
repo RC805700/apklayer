@@ -711,6 +711,24 @@ def test_window_open():
         sh.stop()
 
 
+def test_prepare():
+    sh = Shell(free_display())
+    try:
+        c = sh.client("prep.app")
+        log = lambda: open(os.path.join(sh.tmp, "shell.log"), errors="replace").read()
+        for neural in (0, 1):
+            mark = log().count("ahead build done")
+            c.send(23, struct.pack("<i", neural))   # MSG_PREPARE
+            end = time.time() + 15
+            while time.time() < end and log().count("ahead build done") <= mark:
+                time.sleep(0.05)
+            assert "preparing ahead (neural %d" % neural in log(), log()
+            assert log().count("ahead build done") > mark, log()
+        print("  MSG_PREPARE (ahead build, neural on/off) OK")
+    finally:
+        sh.stop()
+
+
 def main():
     print("x11 native shell tests:", BIN)
     test_identity_splash()
@@ -720,7 +738,8 @@ def main():
     test_clipboard_dnd_state()
     test_app_drag_out()
     test_window_open()
-    print("OK: x11 native shell (identity/splash, configure/scale/turn, test input, rebuffer, fit, rich clipboard, XDND hover/drop, app drag out, window-open, state)")
+    test_prepare()
+    print("OK: x11 native shell (identity/splash, configure/scale/turn, test input, rebuffer, fit, rich clipboard, XDND hover/drop, app drag out, window-open, prepare-ahead, state)")
 
 
 if __name__ == "__main__":

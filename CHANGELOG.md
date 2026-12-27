@@ -1,3 +1,7 @@
+## 2026-12-27: X11 native shell: render filter prepared ahead
+- `sharpen_win_ahead` (`MSG_PREPARE`) is implemented on X11: `sharpen_ahead.c` builds the pass and frame generation on the worker using the compositor's render node (`APKLAYER_COMPOSITOR_GPU`, else the first `/dev/dri/renderD*`), `sharpen_main_wake` wakes the main loop for its first GL context, `sharpen_ahead_tick` runs each turn, and `sharpen_win_import` adopts the prepared instance.
+- Checked: `tests/x11/native.py` (MSG_PREPARE with neural off/on, ahead build done), and live on Xorg/mwm with `tests/x11/gbm-frame.c filter` after MSG_PREPARE (prepared instance adopted, 30 filtered frames through DRI3/Present, buffers released).
+
 ## 2026-12-27: X11 native shell: window-open states
 - `bridge/shell-x11`: `MSG_WINDOW_MODE`'s `WO_*` field now sets EWMH `_NET_WM_STATE` (maximized/fullscreen) before the window is mapped; `WO_AUTO` maximizes on x86 or with an XInput2 touchscreen and leaves dialogs floating; game mode opens fullscreen.
 - Watches `_NET_WM_STATE` property changes from the WM: a desktop leaving fullscreen (or F11) clears `keep_fullscreen`, so the app's own immersive mode works afterwards; maximized state and restore follow the WM.
