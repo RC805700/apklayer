@@ -14,6 +14,7 @@
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <functional>
 #include <ftw.h>
 #include <grp.h>
 #include <pwd.h>
@@ -277,12 +278,27 @@ std::vector<Step> appView(const Layout& l, const Instance& inst, const std::stri
                     break;
                 }
         for (const std::string& s : shut) steps.push_back({Step::Tmpfs, s});
+        // start-up files read-only; where one (or a folder above it) sits in a folder anyone may write, that folder, so it is not made or moved either.
+        // Writes there fail with EROFS; the broker refuses the rest (cli/broker.cpp). shortcut: a home anyone may write (0777) is bound as it is
+        for (const std::string& raw : startupPaths()) {
+            std::vector<std::string> links;
+            chain(raw, &links);
+            for (const std::string& p : {raw, links.back()}) {
+                if (!under(p, home) || p == home) continue;
+                size_t at = home.size();
+                struct stat st{};
+                while (at != std::string::npos && !(::stat(p.substr(0, at).c_str(), &st) == 0 && (st.st_mode & S_IWOTH))) at = p.find('/', at + 1);
+                std::string keep = realPath(p.substr(0, at));
+                if (exists(keep) && under(keep, home)) ro.push_back(keep);
+            }
+        }
+        std::sort(ro.begin(), ro.end());
         ro.push_back(home);
     }
     auto bindShared = [&](bool late) {
         std::string last;
         for (const std::string& r : ro)
-            if (r != home && inAll(r) == late && (last.empty() || !under(r, last))) { bind(r, r, false); last = r; }
+            if (r != home && inAll(r) == late && (last.empty() || !under(r, last))) { bind(r, r, false, !isDir(r)); last = r; }
     };
     bindShared(false);
     std::vector<Step> lateLinks;
@@ -357,6 +373,40 @@ bool homeAccess(const Layout& l, const Instance& inst, const std::string& packag
     if (property(info, "system") != "true") return false;
     for (const std::string& p : split(property(info, "permissions"), ';')) if (p == "android.permission.MANAGE_EXTERNAL_STORAGE") return true;
     return false;
+}
+
+std::vector<std::string> startupPaths() {
+    std::string home = realPath(homeDir());
+    std::vector<std::string> out;
+    for (const char* p : {".profile", ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".bash_aliases", ".zshrc", ".zshenv", ".zprofile", ".zlogin",
+                          ".zlogout", ".pam_environment", ".xprofile", ".xsession", ".xsessionrc", ".xinitrc", ".ssh", "bin", ".local/bin"})
+        out.push_back(join(home, p));
+    for (const std::string& config : {join(home, ".config"), getenvOr("XDG_CONFIG_HOME", "")})
+        for (const char* p : {"autostart", "systemd", "environment.d", "apklayer", "plasma-workspace", "fish"})
+            if (!config.empty() && config[0] == '/') out.push_back(join(config, p));
+    for (const std::string& data : {join(home, ".local/share"), getenvOr("XDG_DATA_HOME", "")})
+        for (const char* p : {"applications", "systemd", "dbus-1"})
+            if (!data.empty() && data[0] == '/') out.push_back(join(data, p));
+    return out;
+}
+
+void chain(const std::string& path, std::vector<std::string>* out) {
+    std::string done, rest = path;
+    for (int links = 0; !rest.empty();) {
+        size_t slash = rest.find('/');
+        std::string name = rest.substr(0, slash);
+        rest = slash == std::string::npos ? "" : rest.substr(slash + 1);
+        if (name.empty() || name == ".") continue;
+        if (name == "..") { out->push_back(done); done.erase(std::min(done.size(), done.find_last_of('/'))); continue; }
+        std::string next = done + "/" + name;
+        char buf[4096];
+        ssize_t n = readlink(next.c_str(), buf, sizeof buf);
+        if (n <= 0 || n == (ssize_t)sizeof buf || ++links > 40) { done = next; continue; }
+        out->push_back(next);
+        if (buf[0] == '/') done.clear();
+        rest = std::string(buf, n) + "/" + rest;
+    }
+    out->push_back(done);
 }
 
 std::vector<std::string> driveRoots() {
@@ -536,19 +586,17 @@ bool grantPath(const Instance& inst, int pid, const std::string& path) {
     return WIFEXITED(st) && WEXITSTATUS(st) == 0;
 }
 
-void reclaim(const std::string& dir) {
-    struct stat st{};
-    if (lstat(dir.c_str(), &st) != 0 || st.st_uid == getuid()) return;
+// Runs `work` in a user namespace of its own (the instance's may be down): there the app uids are mapped and the user may read and chown them.
+static bool asSandboxRoot(const std::function<bool()>& work) {
     int go[2], done[2];
     if (pipe2(go, O_CLOEXEC) != 0 || pipe2(done, O_CLOEXEC) != 0) die("pipe failed");
     pid_t worker = fork();
-    if (worker == 0) {  // a user namespace of its own (the instance's may be down): there the app uids are mapped and the user may chown them
+    if (worker == 0) {
         char byte;
         if (unshare(CLONE_NEWUSER) != 0) _exit(1);
         (void)!write(go[1], "x", 1);
         if (read(done[0], &byte, 1) != 1 || byte != 'y') _exit(1);
-        chownTree(dir, 1000);
-        _exit(0);
+        _exit(work() ? 0 : 1);
     }
     char byte = 0;
     bool mapped = read(go[0], &byte, 1) == 1 && writeMaps(worker);
@@ -556,7 +604,35 @@ void reclaim(const std::string& dir) {
     int status = 0;
     waitpid(worker, &status, 0);
     for (int fd : {go[0], go[1], done[0], done[1]}) close(fd);
-    if (!mapped || !WIFEXITED(status) || WEXITSTATUS(status) != 0) fprintf(stderr, "apklayer: cannot take %s back from the sandbox's uids\n", dir.c_str());
+    return mapped && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+void reclaim(const std::string& dir) {
+    struct stat st{};
+    if (lstat(dir.c_str(), &st) != 0 || st.st_uid == getuid()) return;
+    if (!asSandboxRoot([&] { chownTree(dir, 1000); return true; })) fprintf(stderr, "apklayer: cannot take %s back from the sandbox's uids\n", dir.c_str());
+}
+
+static void addSizes(const std::string& dir, bool cache, int depth, uint64_t out[2]) {
+    for (const std::string& name : listDir(dir)) {
+        const std::string path = dir + "/" + name;
+        struct stat st{};
+        if (lstat(path.c_str(), &st) != 0) continue;  // links are not followed: an app's own could point anywhere
+        bool cached = cache || (depth < 2 && (name == "cache" || name == "code_cache"));  // app/cache, device/code_cache, ...
+        if (S_ISDIR(st.st_mode)) addSizes(path, cached, depth + 1, out);
+        else if (S_ISREG(st.st_mode)) { out[0] += (uint64_t)st.st_size; if (cached) out[1] += (uint64_t)st.st_size; }
+    }
+}
+
+bool printDataSizes(const std::vector<std::pair<std::string, std::string>>& apps) {
+    return asSandboxRoot([&] {
+        for (const auto& [name, dir] : apps) {
+            uint64_t sizes[2] = {0, 0};
+            addSizes(dir, false, 0, sizes);
+            printf("%s %llu %llu\n", name.c_str(), (unsigned long long)sizes[0], (unsigned long long)sizes[1]);
+        }
+        return fflush(stdout) == 0;
+    });
 }
 
 }  // namespace apklayer

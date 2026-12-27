@@ -10,6 +10,7 @@ export component ConfigRows inherits VerticalLayout {  // itself the layout: a w
     in property <length> reserve: 64px;  // the page and card paddings around the rows
     in property <int> first: 0;           // paged: the first entry shown and how many (0: all)
     in property <int> count: 0;
+    in property <bool> tight;             // little height: the help texts go
 
     for e[ei] in root.entries : VerticalLayout { if root.count == 0 || (ei >= root.first && ei < root.first + root.count) : VerticalLayout {
         // not Row: its one-line, elided help made the row as wide as the longest help and clipped the page. The help is a direct child of this
@@ -22,7 +23,7 @@ export component ConfigRows inherits VerticalLayout {  // itself the layout: a w
             MaterialText { text: e.title; style: MaterialTypography.body_large; color: MaterialPalette.on_surface; wrap: word-wrap; min-height: self.preferred-height; horizontal-stretch: 1; vertical-alignment: center; }
             if e.own : Tag { text: root.app == "" ? "Set" : "This app"; strong: true; }
         }
-        if e.help != "" : HorizontalLayout {
+        if e.help != "" && !root.tight : HorizontalLayout {
             padding-left: MaterialStyleMetrics.padding_16;
             padding-right: MaterialStyleMetrics.padding_16;
             MaterialText { text: e.help; style: MaterialTypography.body_small; color: MaterialPalette.on_surface_variant; wrap: word-wrap; min-height: self.preferred-height; }
@@ -35,7 +36,7 @@ export component ConfigRows inherits VerticalLayout {  // itself the layout: a w
             spacing: MaterialStyleMetrics.spacing_8;
             alignment: start;
             if e.kind == "choice" : ChoiceRow { horizontal-stretch: 1; labels: e.choices; current: e.value; enabled: !Backend.busy; reserve: root.reserve + 32px; cap: root.app == "" ? Metrics.col-width : 100000px; chosen(c) => { Backend.set-config(root.app, e.key, c); } }
-            if e.kind == "text" : TextField {
+            if e.kind == "text" : TextField { changed has-focus => { Backend.text-focus(self.has-focus); }
                 horizontal-stretch: 1;
                 min-width: 240px;
                 label: e.title;
@@ -64,21 +65,22 @@ holder := Rectangle {
             spacing: MaterialStyleMetrics.spacing_8;
             ChoiceRow { labels: ["Data", "Options"]; current: root.view; reserve: 32px; cap: Metrics.col-width; chosen(v) => { root.view = v; } }
             body := PageBody { }
-            pager := PagerBar { count: root.data ? 2 : Backend.config.length; per-page: root.per-page; }
+            pager := PagerBar { count: root.data ? (Metrics.short ? 1 : 2) : Backend.config.length; per-page: root.per-page; }
         }
     }
 Overlay {
   x: body.absolute-position.x - holder.absolute-position.x; y: body.absolute-position.y - holder.absolute-position.y; width: body.width; height: body.height;
   
                 vertical-stretch: 1;
-                if root.data : ScrollView {  // the net for a card taller than the window
+                if root.data : ScrollView { horizontal-scrollbar-policy: ScrollBarPolicy.always-off;  // the safety net (no horizontal bar: it would take 8 px of the height)
+                    x: 0;  // under the Data/Options row, not centred in the page
                     width: min(parent.width, 840px);
                     height: parent.height;
                     viewport-width: self.visible_width;
                     VerticalLayout {
                         spacing: MaterialStyleMetrics.spacing_8;
                         alignment: start;
-                        if pager.first == 0 : FilledCard {
+                        if pager.first == 0 && !Metrics.short : FilledCard {  // little height: the help goes, as in Options
                             VerticalLayout {
                                 padding: MaterialStyleMetrics.padding_16;
                                 MaterialText {
@@ -89,7 +91,7 @@ Overlay {
                                 }
                             }
                         }
-                        if pager.first + root.per-page > 1 : FilledCard {
+                        if Metrics.short || pager.first + root.per-page > 1 : FilledCard {
                             VerticalLayout {
                                 padding: MaterialStyleMetrics.padding_16;
                                 spacing: MaterialStyleMetrics.spacing_8;
@@ -99,12 +101,14 @@ Overlay {
                                     style: MaterialTypography.body_medium;
                                     color: MaterialPalette.on_surface;
                                     wrap: word-wrap;
+                                    overflow: Metrics.short ? TextOverflow.elide : TextOverflow.clip;
+                                    height: Metrics.short ? (body.height < 180px ? 20px : 40px) : self.preferred-height;
                                 }
                                 HorizontalLayout {
                                     spacing: MaterialStyleMetrics.spacing_8;
-                                    target := TextField {
+                                    target := TextField { changed has-focus => { Backend.text-focus(self.has-focus); }
                                         horizontal-stretch: 1;
-                                        label: "New folder (absolute path, empty or new)";
+                                        label: "New folder (absolute path)";
                                         accessible-label: "New data folder";
                                     }
                                     FilledButton {
@@ -121,7 +125,8 @@ Overlay {
                     width: parent.width;
                     height: parent.height;
                     spacing: MaterialStyleMetrics.spacing_16;
-                    for c in Metrics.cols : ConfigRows { alignment: start; entries: Backend.config; app: ""; first: pager.first + c * root.per-col; count: root.per-col; }
+                    // equal columns: by preferred width the one with a long help text squeezed the other until its chips overlapped
+                    for c in Metrics.cols : ConfigRows { width: (parent.width - (Metrics.cols - 1) * MaterialStyleMetrics.spacing_16) / Metrics.cols; alignment: start; tight: Metrics.short; entries: Backend.config; app: ""; first: pager.first + c * root.per-col; count: root.per-col; }
                 }
             
 }

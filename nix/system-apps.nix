@@ -22,6 +22,10 @@
     "ExternalStorageProvider"
     "TelephonyProvider"
     "DocumentsUI"
+    "LineageSettingsProvider"
+    "LineageParts"
+    "Settings"
+    "SettingsIntelligence"
   ];
 in
   writeShellApplication {
@@ -40,7 +44,7 @@ in
       for app in ${lib.escapeShellArgs providers}; do
           apk="${systemApps}/$app.apk"
           if [ -e "$apk" ]; then
-              apklayer install "$apk"
+              apklayer install --system "$apk"
           else
               echo "apklayer: no $app in the prebuilts, skipped" >&2
           fi

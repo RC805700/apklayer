@@ -6,13 +6,14 @@ import { Palette } from "std-widgets.slint";
 import { Backend, AppIcons, PropEntry } from "backend.slint";
 import { AppsPage } from "apps.slint";
 import { InstancesPage } from "instances.slint";
+import { InstancePage } from "instance.slint";
 import { PropsPage } from "props.slint";
 import { DevicePage } from "device.slint";
 import { HardwarePage } from "hardware.slint";
 import { SettingsPage } from "settings.slint";
 import { FirstRunPage, UpdateBanner } from "setup.slint";
 import { PageDialog } from "dialog.slint";
-import { BottomBar, Metrics } from "widgets.slint";
+import { BottomBar, SideRail, Metrics } from "widgets.slint";
 
 export { Backend }
 
@@ -29,11 +30,16 @@ export component AppWindow inherits MaterialWindow {
 
     in-out property <int> page;
     in-out property <bool> app-detail-open;
+    property <bool> instance-open;
     out property <bool> is-dark: Palette.color-scheme == ColorScheme.dark;
     // set on a width change, not bound to the width: the rail's presence changes the window's own minimum width (a binding loop)
     property <bool> wide;
     // the Waydroid dialog's content width: the dialog sizes to its minimum (420 with its padding) when wide, the screen on a phone
     property <length> waydroid-content-w: !root.wide ? root.width - 2 * MaterialStyleMetrics.padding_24 : 420px - 2 * MaterialStyleMetrics.padding_24;
+    // the phone's keyboard was swiped away (src/osk.cpp): the focus leaves the text field, so a tap on it brings the keyboard again
+    property <int> keyboard-dismissed: Backend.keyboard-dismissed;
+    changed keyboard-dismissed => { focus-sink.focus(); }
+    focus-sink := FocusScope { width: 0; height: 0; }
     property <bool> expanded;
     // a phone turned on its side: no app bar, a bottom bar of icons (the room goes to the page)
     property <bool> short: root.height < 420px;
@@ -41,15 +47,17 @@ export component AppWindow inherits MaterialWindow {
     function classify() {
         root.wide = root.width >= 600px && root.height >= 480px;
         root.expanded = root.wide && root.width >= 840px;
-        Metrics.content-width = root.width - (root.wide ? 96px : 0px);
+        Metrics.content-width = root.width - (root.wide ? 96px : root.height < 420px ? 56px : 0px);
         Metrics.compact = !root.wide;
+        Metrics.short = root.height < 420px;
         Metrics.cols = Math.max(1, Math.min(3, Math.floor(Metrics.content-width / 640px)));
         Metrics.col-width = Math.min(840px, Metrics.content-width / Metrics.cols);
+        Metrics.list-cols = Metrics.short && Metrics.content-width >= 600px ? 2 : Metrics.cols;
         Metrics.page-max = Metrics.cols * 840px;
     }
-    changed width => { root.classify(); }
-    changed height => { root.classify(); }
-    init => { root.classify(); }
+    changed width => { root.classify(); Backend.window-size(root.width / 1phx, root.height / 1phx); }
+    changed height => { root.classify(); Backend.window-size(root.width / 1phx, root.height / 1phx); }
+    init => { root.classify(); Backend.window-size(root.width / 1phx, root.height / 1phx); }
     property <[NavigationItem]> nav: [
         { icon: AppIcons.apps, text: "Apps" },
         { icon: AppIcons.layers, text: "Instances" },
@@ -96,9 +104,16 @@ export component AppWindow inherits MaterialWindow {
         confirm-dialog.show();
     }
 
+    property <bool> note-open;
+    property <int> note-serial: Backend.message-serial;
+    changed note-serial => { root.note-open = true; note-timer.running = false; note-timer.running = true; }
+    note-timer := Timer { interval: 6s; running: false; triggered => { root.note-open = false; self.running = false; } }
+
     if Backend.first-run : FirstRunPage { width: root.width; height: root.height; }
     if !Backend.first-run : HorizontalLayout {
         if root.wide : NavigationRail {
+            width: 96px;  // the width classify() takes off the pages: left to the layout, the rail takes a share of the spare room
+            horizontal-stretch: 0;
             items: root.nav;
             current-index: root.page;
             fab-icon: root.fab-icon;
@@ -106,8 +121,13 @@ export component AppWindow inherits MaterialWindow {
             index-changed(i) => { root.page = i; }
             fab-clicked => { root.fab-clicked(); }
         }
+        if root.short && !(root.page == 0 && root.app-detail-open && Backend.has-current-app) : SideRail {  // an app's detail has its own Back: the room goes to it
+            items: root.nav;
+            current-index: root.page;
+            index-changed(i) => { root.page = i; }
+        }
         VerticalLayout {
-            if !root.short : HorizontalLayout {
+            if !root.short && !(root.page == 0 && !root.wide && root.app-detail-open && Backend.has-current-app) : HorizontalLayout {  // an app's detail has its own header
                 padding-left: MaterialStyleMetrics.padding_12;  // M3: 16 dp to the title; the bar without a leading button has 4
                 SmallAppBar {
                     title: root.titles[root.page] + "  ·  " + Backend.instance;
@@ -121,6 +141,12 @@ export component AppWindow inherits MaterialWindow {
                     }
                 }
             }
+            // a turned phone has no room for the app bar: one line of title
+            if root.short && !(root.page == 0 && root.app-detail-open && Backend.has-current-app) : HorizontalLayout {
+                padding-left: MaterialStyleMetrics.padding_16;
+                padding-top: MaterialStyleMetrics.padding_8;
+                MaterialText { text: root.titles[root.page] + "  ·  " + Backend.instance; style: MaterialTypography.title_medium; color: MaterialPalette.on_surface; overflow: elide; }
+            }
             Rectangle {
                 height: MaterialStyleMetrics.size_4;
                 if Backend.busy : LinearProgressIndicator { width: 100%; height: 100%; indeterminate: true; }
@@ -132,6 +158,28 @@ export component AppWindow inherits MaterialWindow {
                 padding-top: MaterialStyleMetrics.padding_8;
                 banner := UpdateBanner { horizontal-stretch: 1; }
             }
+            // the latest result (and the CLI's "older than the manager" notice): a slim row in the layout, never over a page; it goes after 6 s or on a tap
+            if root.note-open && Backend.message != "" : Rectangle {
+                height: 40px;
+                background: MaterialPalette.inverse_surface;
+                accessible-role: text;
+                accessible-label: Backend.message;
+                HorizontalLayout {
+                    padding-left: MaterialStyleMetrics.padding_16;
+                    padding-right: MaterialStyleMetrics.padding_16;
+                    spacing: MaterialStyleMetrics.spacing_8;
+                    MaterialText {
+                        text: Backend.message;
+                        overflow: elide;
+                        vertical-alignment: center;
+                        style: MaterialTypography.body_medium;
+                        color: MaterialPalette.inverse_on_surface;
+                    }
+                    MaterialText { width: 24px; text: "×"; accessible-label: "Dismiss"; vertical-alignment: center; horizontal-alignment: center;
+                                   style: MaterialTypography.title_large; color: MaterialPalette.inverse_on_surface; }
+                }
+                TouchArea { clicked => { root.note-open = false; } }
+            }
             Rectangle {
                 vertical-stretch: 1;
                 if root.page == 0 : AppsPage {
@@ -141,7 +189,8 @@ export component AppWindow inherits MaterialWindow {
                     detail-open <=> root.app-detail-open;
                     confirm(k, t) => { root.ask(k, t); }
                 }
-                if root.page == 1 : InstancesPage { width: 100%; height: 100%; confirm(k, t) => { root.ask(k, t); } }
+                if root.page == 1 && !root.instance-open : InstancesPage { width: 100%; height: 100%; confirm(k, t) => { root.ask(k, t); } open => { root.instance-open = true; } }
+                if root.page == 1 && root.instance-open : InstancePage { width: 100%; height: 100%; confirm(k, t) => { root.ask(k, t); } back => { root.instance-open = false; } }
                 if root.page == 2 : PropsPage {
                     width: 100%;
                     height: 100%;
@@ -150,41 +199,17 @@ export component AppWindow inherits MaterialWindow {
                 if root.page == 3 : DevicePage { width: 100%; height: 100%; }
                 if root.page == 4 : HardwarePage { width: 100%; height: 100%; }
                 if root.page == 5 : SettingsPage { width: 100%; height: 100%; }
-                if !root.wide && root.fab-text != "" && !(root.page == 0 && root.app-detail-open && Backend.has-current-app) : FloatingActionButton {
+                if !root.wide && root.fab-text != "" && !(root.page == 1 && root.instance-open) && !(root.page == 0 && root.app-detail-open && Backend.has-current-app) : FloatingActionButton {
                     x: parent.width - self.width - MaterialStyleMetrics.padding_16;
-                    y: parent.height - self.height - MaterialStyleMetrics.padding_16;
+                    y: parent.height - self.height - (root.short ? 4px : MaterialStyleMetrics.padding_16);
                     icon: root.fab-icon;
                     text: root.width >= 480px ? root.fab-text : "";  // the pager shares the row on a phone
                     accessible-label: root.fab-text;
                     clicked => { root.fab-clicked(); }
                 }
-                // M3 snackbar: the latest result for four seconds
-                snackbar := Rectangle {
-                    property <int> serial: Backend.message-serial;
-                    changed serial => { self.opacity = 1; snack-timer.running = false; snack-timer.running = true; }
-                    x: (parent.width - self.width) / 2;
-                    y: parent.height - self.height - (root.wide ? MaterialStyleMetrics.padding_16 : 88px);
-                    width: min(parent.width - 2 * MaterialStyleMetrics.padding_16, 560px);
-                    height: snack-text.preferred-height + 2 * MaterialStyleMetrics.padding_14;
-                    opacity: 0;
-                    visible: self.opacity > 0;
-                    border-radius: MaterialStyleMetrics.border_radius_4;
-                    background: MaterialPalette.inverse_surface;
-                    animate opacity { duration: 150ms; }
-                    snack-text := MaterialText {
-                        x: MaterialStyleMetrics.padding_16;
-                        width: parent.width - 2 * MaterialStyleMetrics.padding_16;
-                        text: Backend.message;
-                        wrap: word-wrap;
-                        style: MaterialTypography.body_medium;
-                        color: MaterialPalette.inverse_on_surface;
-                    }
-                    snack-timer := Timer { interval: 4s; running: false; triggered => { snackbar.opacity = 0; self.running = false; } }
-                    TouchArea { clicked => { snackbar.opacity = 0; } }
-                }
             }
-            if !root.wide : BottomBar {
-                short: root.short;
+            if !root.wide && !root.short : BottomBar {
+                short: false;
                 items: root.nav;
                 current-index: root.page;
                 index-changed(i) => { root.page = i; }
@@ -196,9 +221,9 @@ export component AppWindow inherits MaterialWindow {
         x: 0; y: 0; width: root.width; height: root.height; full: !root.wide;
         title: root.ask-kind == "uninstall" ? "Uninstall " + root.ask-target + "?" : root.ask-kind == "clear-data" ? "Clear the data of " + root.ask-target + "?"
              : root.ask-kind == "switch-addon" ? "Switch to " + root.ask-target + "?"
-             : root.ask-kind == "remove-addon" ? "Remove " + root.ask-target + "?" : "Remove instance " + root.ask-target + "?";
+             : root.ask-kind == "remove-addon" ? "Remove " + root.ask-target + "?" : root.ask-kind == "wipe-instance" ? "Wipe instance " + root.ask-target + "?" : "Remove instance " + root.ask-target + "?";
         default-action-text: root.ask-kind == "uninstall" ? "Uninstall" : root.ask-kind == "clear-data" ? "Clear data"
-            : root.ask-kind == "switch-addon" ? "Switch" : "Remove";
+            : root.ask-kind == "switch-addon" ? "Switch" : root.ask-kind == "wipe-instance" ? "Wipe" : "Remove";
         actions: ["Cancel"];
         MaterialText {
             max-width: 400px;
@@ -209,12 +234,14 @@ export component AppWindow inherits MaterialWindow {
                 : root.ask-kind == "clear-data" ? "The app is stopped and its files in instance " + Backend.instance + " are deleted."
                 : root.ask-kind == "remove-addon" ? "Its apps and their data in every instance are removed. Apps that use it may stop working."
                 : root.ask-kind == "switch-addon" ? "Switching removes the current provider’s apps and their data in every instance. You may need to sign in again."
+                : root.ask-kind == "wipe-instance" ? "Instance " + root.ask-target + " is stopped and everything it saved is deleted: app data and sign-ins, its files (/sdcard), permissions and settings. Installed apps and other instances stay. This cannot be undone."
                 : "The instance is stopped and its data, storage and app data are deleted.";
         }
         default-action-clicked => {
             if root.ask-kind == "uninstall" { Backend.uninstall(root.ask-target); root.app-detail-open = false; }
             if root.ask-kind == "clear-data" { Backend.clear-data(root.ask-target); }
             if root.ask-kind == "remove-instance" { Backend.remove-instance(root.ask-target); }
+            if root.ask-kind == "wipe-instance" { Backend.wipe-instance(root.ask-target); }
             if root.ask-kind == "remove-addon" { Backend.addon-remove(root.ask-target); }
             if root.ask-kind == "switch-addon" { Backend.addon-install(root.ask-target); }
             self.close();
@@ -240,7 +267,7 @@ export component AppWindow inherits MaterialWindow {
                     MaterialText { max-width: 340px; wrap: word-wrap; text: Backend.preview-permissions; style: MaterialTypography.body_small; color: MaterialPalette.on_surface_variant; accessible-label: "Permissions"; }
                 }
             }
-            apk-path := TextField { min-width: 280px; max-height: 64px; label: "Path of the .apk"; accessible-label: "APK path"; text <=> root.apk-path; accepted => { Backend.preview-path(self.text); } }
+            apk-path := TextField { changed has-focus => { Backend.text-focus(self.has-focus); } min-width: 280px; max-height: 64px; label: "Path of the .apk"; accessible-label: "APK path"; text <=> root.apk-path; accepted => { Backend.preview-path(self.text); } }
             HorizontalLayout {
                 alignment: start;
                 spacing: MaterialStyleMetrics.spacing_8;
@@ -316,7 +343,7 @@ export component AppWindow inherits MaterialWindow {
             spacing: MaterialStyleMetrics.spacing_12;
             MaterialText { max-width: 400px; wrap: word-wrap; style: MaterialTypography.body_medium; color: MaterialPalette.on_surface_variant;
                            text: "Its own Android services, data and storage. Letters, digits, - and _."; }
-            instance-id := TextField { min-width: 280px; max-height: 64px; label: "Name"; accessible-label: "Instance name"; }
+            instance-id := TextField { changed has-focus => { Backend.text-focus(self.has-focus); } min-width: 280px; max-height: 64px; label: "Name"; accessible-label: "Instance name"; }
         }
         default-action-clicked => { if instance-id.text != "" { Backend.create-instance(instance-id.text); instance-id.text = ""; self.close(); } }
         action-clicked => { self.close(); }
@@ -356,8 +383,8 @@ export component AppWindow inherits MaterialWindow {
         actions: root.editing.source == "instance" ? ["Cancel", "Remove override"] : ["Cancel"];
         VerticalLayout {
             spacing: MaterialStyleMetrics.spacing_12;
-            prop-key := TextField { min-width: 280px; max-height: 64px; label: "Name"; accessible-label: "Property name"; text: root.editing.key; read-only: !root.editing-new; }
-            prop-value := TextField { min-width: 280px; max-height: 64px; label: "Value"; accessible-label: "Property value"; text: root.editing.value; }
+            prop-key := TextField { changed has-focus => { Backend.text-focus(self.has-focus); } min-width: 280px; max-height: 64px; label: "Name"; accessible-label: "Property name"; text: root.editing.key; read-only: !root.editing-new; }
+            prop-value := TextField { changed has-focus => { Backend.text-focus(self.has-focus); } min-width: 280px; max-height: 64px; label: "Value"; accessible-label: "Property value"; text: root.editing.value; }
             MaterialText { max-width: 400px; wrap: word-wrap; style: MaterialTypography.body_small; color: MaterialPalette.on_surface_variant;
                            text: "Applies when instance " + Backend.instance + " starts next."; }
         }

@@ -27,8 +27,13 @@ layout(binding = 13) uniform sampler2D realA;
 layout(binding = 14) uniform sampler2D realB;
 layout(binding = 15) uniform sampler2D flowT0;
 layout(binding = 16) uniform sampler2D flowT1;
+#ifdef DF_FLOW_RG  // apklayer patch: the flow alone, half the bytes of every read, where nothing reads the guide (no 256 and no 512 in DF_PRODUCT_OPTS)
+layout(binding = 17, rg16f) uniform writeonly image2D flowO0;
+layout(binding = 18, rg16f) uniform writeonly image2D flowO1;
+#else
 layout(binding = 17, rgba16f) uniform writeonly image2D flowO0;   // rg: the flow; b: its own Real's luma at that texel (the guide of full_flow_g)
 layout(binding = 18, rgba16f) uniform writeonly image2D flowO1;
+#endif
 
 // The mobile patch search (df_patch_t): per level, I0's luma and its central differences packed (T, gx, gy) in an RGBA16F texture per Real
 // (df_grad writes them through the storage views), so a patch pixel costs one fetch instead of five.
@@ -38,10 +43,23 @@ layout(binding = 23, rgba16f) uniform writeonly image2D outGA;
 layout(binding = 24, rgba16f) uniform writeonly image2D outGB;
 
 #ifdef ZFG_DF_IMAGE_OUT
-layout(binding = 20, rgb10_a2) uniform writeonly image2D out_image;  // the ZeroFG core: the output picture (or its internal copy)
+layout(binding = 20) uniform writeonly image2D out_image;  // the ZeroFG core: the output picture (or its internal copy). apklayer patch: no format (upstream rgb10_a2): it may be the window's own 8-bit buffer
 #endif
 // The cleanup only around doubts: a flag per tile, then the list of the tiles with a flag in their 3 x 3, and the dispatch over them.
 layout(std430, binding = 25) buffer CleanBuf { uvec4 c_args; uint c_count; uint c_pad[3]; uint c_corr[6]; int c_cut; uint c_pad2; uint c_words[]; };
+// apklayer patch: c_words holds the number of doubtful pixels of each 8 x 8 cell (upstream: a flag per 16 x 16 tile), then the list. The cleanup
+// changes a pixel only when over 30 % of the 9 x 9 around it are doubtful, 25 of 81; every 9 x 9 window lies in some 2 x 2 cells, so cells whose
+// 2 x 2 hold fewer are skipped without a change to the picture. At the picture's border the windows count its edge pixels repeatedly: one is enough.
+#define DF_CLEAN_LEAST 25u
+uint df_cells_doubts(ivec2 c, ivec2 cells) {  // the doubts in the cells c .. c + 1
+  uint n = 0u;
+  for (int k = 0; k < 4; ++k) {
+    ivec2 q = c + ivec2(k & 1, k >> 1);
+    if (all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, cells))) n += c_words[q.y * cells.x + q.x];
+  }
+  bool edge = any(lessThanEqual(c, ivec2(0))) || any(greaterThanEqual(c + 2, cells));
+  return edge && n != 0u ? DF_CLEAN_LEAST : n;
+}
 
 layout(push_constant) uniform Push {
   ivec4 a;
@@ -60,6 +78,7 @@ layout(constant_id = 1) const int DF_OPTS = 0;
 // RZ+ (2026-11-20): 32 the camera's shift as a start of the patch search (df_cam.comp), 64 the HUD hold (df_final.comp), 128 the cut
 // over the lit points (df_cut.comp).
 layout(constant_id = 2) const int DF_PRODUCT_OPTS = 0;
+#define DF_LIGHT ((DF_PRODUCT_OPTS & 1024) != 0)  // apklayer patch: integrated GPUs (CreateInfo::final_light): the cheaper forms
 // RZ+: the camera search's reach on the coarsest level, in its pixels (+-12 on a ~40 px wide level is about +-380 px at 1280).
 #define DF_CAM_R 12
 // RZ+ HUD hold: a pixel within DF_HUD_BAR in place, with texture, for DF_HUD_PAIRS pairs in a row is the screen.
@@ -254,6 +273,11 @@ vec3 grad_at(bool b_side, int x, int y) {
 // The finest flow and, beside it, the luma of the flow's own Real at that texel (the level the flow is solved on): the guide full_flow_g reads
 // with the flow in the same gathers, written here for free.
 void store_flow_t(int d, int x, int y, vec2 f) {
+#ifdef DF_FLOW_RG
+  if (d != 0) imageStore(flowO1, ivec2(x, y), vec4(f, 0.0, 0.0));
+  else imageStore(flowO0, ivec2(x, y), vec4(f, 0.0, 0.0));
+#else
   if (d != 0) imageStore(flowO1, ivec2(x, y), vec4(f, tex_at(true, x, y), 0.0));
   else imageStore(flowO0, ivec2(x, y), vec4(f, tex_at(false, x, y), 0.0));
+#endif
 }

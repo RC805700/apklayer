@@ -26,8 +26,9 @@ void text_input_cursor(struct window *w, int x, int top, int bottom)
 
 /* Message: {utf8 window title "\0" utf8 xdg-activation token or ""}. On X11 we
  * approximate xdg_activation_v1 with EWMH _NET_ACTIVE_WINDOW. */
-void activate_message(const uint8_t *p, uint32_t len)
+void activate_message(struct client *c, const uint8_t *p, uint32_t len)
 {
+    (void)c;
     char title[128] = { 0 };
     size_t n = len < sizeof title - 1 ? len : sizeof title - 1;
     memcpy(title, p, n);
@@ -47,5 +48,16 @@ void activate_message(const uint8_t *p, uint32_t len)
         xcb_flush(xc);
         return;
     }
+}
+
+/* Drag out of an app to the desktop is not implemented in the X11 shell yet. */
+void clipboard_drag_out(struct client *c, const uint8_t *p, uint32_t len)
+{
+    (void)c; (void)p; (void)len;
+}
+
+void dragicon_set(const uint8_t *p, uint32_t len)
+{
+    (void)p; (void)len;
 }
 

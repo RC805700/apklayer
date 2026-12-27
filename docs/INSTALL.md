@@ -103,8 +103,8 @@ Apps expect Android's own content providers (settings, media, contacts, calendar
 (the installed apps are shared by all instances):
 
 ```sh
-for a in SettingsProvider MediaProvider ContactsProvider CalendarProvider DownloadProvider UserDictionaryProvider ExternalStorageProvider TelephonyProvider DocumentsUI; do
-    bin/apklayer install "$AL/prebuilts/arm64/system-apps/$a.apk"
+for a in SettingsProvider MediaProvider ContactsProvider CalendarProvider DownloadProvider UserDictionaryProvider ExternalStorageProvider TelephonyProvider DocumentsUI LineageSettingsProvider LineageParts Settings SettingsIntelligence; do
+    bin/apklayer install --system "$AL/prebuilts/arm64/system-apps/$a.apk"
 done
 ```
 
@@ -136,6 +136,7 @@ bin/apklayer instance create work
 bin/apklayer --instance work run com.example.app
 bin/apklayer instances                    # every instance, whether it runs, whether its binder is ready (kernel binder: its devices exist)
 bin/apklayer --instance work stop
+bin/apklayer instance wipe work           # deletes what it saved; the instance and the installed apps stay (also: default)
 bin/apklayer instance remove work         # deletes its data
 ```
 
@@ -170,7 +171,11 @@ instance, with Android's groups. It sees its own data and what Android's `/data`
 gives an app your home. Location (GeoClue), Bluetooth (BlueZ) and the hub's desktop notifications go through `apklayerd`, which runs as you. So
 does what the app's uid may not open but you may (its file broker): GPU device nodes that only your seat's ACL or a group opens (`/dev/dri/*`,
 NVIDIA's `/dev/nvidia*`, `/dev/kfd`), the app's own log, and with home access the files, folders, renames and deletions in your home that their
-permissions close to others.
+permissions close to others. Files that make your desktop run code stay read-only to it, also where they do not exist yet: the bash, zsh and
+sh start-up files, `~/.config/fish`, `~/.pam_environment`, `~/.xprofile`/`.xsession*`/`.xinitrc`, `~/.ssh`, `~/bin`, `~/.local/bin`,
+`~/.config/{autostart,systemd,environment.d,apklayer,plasma-workspace}` and `~/.local/share/{applications,systemd,dbus-1}` (with
+`XDG_CONFIG_HOME`/`XDG_DATA_HOME` too), as Flatpak's `home:ro` or firejail's read-only start-up files do for theirs. A fixed list, not a
+guarantee: a script you run from elsewhere in the home is still writable. Without the sandbox apps run as you and can change all of it.
 
 - The deb sets the host up at install: the AppArmor profile that lets apklayer make user namespaces (Ubuntu 23.10+ restricts them), GPU render
   nodes usable by app uids (`/usr/lib/udev/rules.d/70-apklayer-render.rules`), `uidmap`. A source tree: `sudo sh tools/host-setup/sandbox.sh` once.
@@ -274,7 +279,7 @@ apklayer-manager or run `apklayer setup` (section "Installed package: first run"
 
 ## Fedora
 
-Fedora 43, 44, 45 (x86_64, aarch64): `sudo dnf install ./apklayer-X.Y.Z-1.fc<N>.<cpu>.rpm` from the release (it pulls `java-25-openjdk-devel` and
+Fedora 44, 45 and Rawhide (`fc46`) (x86_64, aarch64): `sudo dnf install ./apklayer-X.Y.Z-1.fc<N>.<cpu>.rpm` from the release (it pulls `java-25-openjdk-devel` and
 the libraries), then open apklayer-manager or run `apklayer setup`. Built by `tools/release/fedora-rpm.sh` (docs/RELEASES.md "The Fedora RPMs").
 
 ## SteamOS (Steam Deck)

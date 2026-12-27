@@ -26,6 +26,8 @@ final class ActivityTask {
 
     /** The window's focus (AppHost's window state), which a started activity takes over. */
     private final BooleanSupplier windowActive;
+    /** The app the next screen returns to, handed on by a trampoline that closed in onCreate. */
+    private String returning;
     /** Until then an empty stack does not end the run (a launcher activity that finished itself, its real screen still to come). */
     long graceUntilMs;
 
@@ -152,6 +154,8 @@ final class ActivityTask {
             if (HostInstallIntents.handle(intent, wantsResult ? top : null)) return;  // the package installer's activities are the hub's
             if (top != null && HostVpnIntents.handle(intent, top, wantsResult)) return;  // VpnService.prepare()'s consent dialog is the hub's
             if (top != null && HostProjection.handle(intent, top, wantsResult)) return;  // the screen-capture consent (audio playback capture)
+            // the desktop is the home: an app sending MAIN/HOME (to step aside) must not open an installed app's HOME activity (Settings' FallbackHome)
+            if (Intent.ACTION_MAIN.equals(intent.getAction()) && intent.hasCategory(Intent.CATEGORY_HOME) && intent.getComponent() == null) return;
             if (HostPortals.open(intent)) return;
             if (top != null && HostPortals.requestPermissions(intent, request == null ? -1 : request.requestCode, top)) return;
             if (top != null && HostPortals.requestRole(intent, top, wantsResult)) return;
@@ -182,6 +186,15 @@ final class ActivityTask {
             startInProcess(intent, info, stack.isEmpty() ? null : stack.peek().get(), wantsResult ? request.requestCode : -1);
             return;
         }
+        // who launched it (the hub's extra; without it the start was this process's own). Taken out before any activity sees the intent, a reused one
+        // included: an app forwards its intent (Settings' search result trampoline), and Android has no such extra
+        String launcher = intent.getStringExtra(HubActivityClient.LAUNCHED_FROM);
+        intent.removeExtra(HubActivityClient.LAUNCHED_FROM);
+        // another app's start without NEW_TASK is its own task's screen on Android, Back returning there: ours is in this window, so that app's is raised
+        // when the screen closes (Settings' search results). A trampoline passes it on to what it starts
+        String back = returning;
+        returning = null;
+        if (launcher != null && !launcher.equals(info.packageName) && (intent.getFlags() & Intent.FLAG_ACTIVITY_NEW_TASK) == 0) back = launcher;
         // task rules: reuse an instance already on the stack, clear what is above it, or clear everything
         List<Class<?>> classes = task().stream().<Class<?>>map(a -> a == null ? null : a.getClass()).toList();
         if (LaunchRules.bringsForward(classes, cls, intent)) { System.out.println("[apklayer] brought forward " + cls.getName() + " depth=" + stack.size()); return; }
@@ -221,6 +234,7 @@ final class ActivityTask {
         if (caller != null) ((ShadowActivity) Shadow.extract(built.get())).setCallingPackage(caller);
         if (caller != null && callingActivity != null && caller.equals(callingActivity.getPackageName()))
             ((ShadowActivity) Shadow.extract(built.get())).setCallingActivity(callingActivity);  // Activity.getCallingActivity (Play services checks its sign-in caller so)
+        ((ShadowHostActivity) Shadow.extract(built.get())).launchedFrom = launcher != null ? launcher : info.packageName;
         // the manifest's screenOrientation is the activity's requested orientation from the start (Robolectric starts it at -1): AppHost.followOrientation
         // reshapes the window, so a landscape-locked game gets a landscape surface and landscape pointer coordinates
         if (info.screenOrientation != ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) built.get().setRequestedOrientation(info.screenOrientation);
@@ -237,9 +251,10 @@ final class ActivityTask {
             System.out.println("[apklayer] finished in onCreate: " + c.get().getClass().getName());
             if (finishedInCreate == null) finishedInCreate = c.get();
             Intent next = ((ShadowApplication) Shadow.extract(RuntimeEnvironment.getApplication())).getNextStartedActivity();  // what it started before (the intro screen)
-            if (next != null) launchStarted(next);
-            else if (previous != null) previous.resume();
-            else graceUntilMs = System.nanoTime() / 1_000_000 + 20000;  // a trampoline that starts the real screen from a coroutine (AnkiDroid's IntentHandler)
+            // resumed first: the next start pauses it again, and a second onPause threw (Settings' All apps page finishes into its Compose one)
+            if (previous != null) previous.resume();
+            if (next != null) { returning = back; launchStarted(next); }
+            else if (previous == null) graceUntilMs = System.nanoTime() / 1_000_000 + 20000;  // a trampoline that starts the real screen from a coroutine (AnkiDroid's IntentHandler)
             return;
         }
         if (bottom) StartTrace.firstFrame(c.get());
@@ -252,6 +267,7 @@ final class ActivityTask {
             stopped.add(previous.get());
         }
         stack.push(c);
+        if (stack.size() > 1) ((ShadowHostActivity) Shadow.extract(c.get())).returnsTo = back;  // alone, its window closes with it
         // finish() and then startActivity() (an activity restarting itself): Android destroys the finished one once the new one is up
         for (ActivityController<? extends Activity> old : List.copyOf(stack))
             if (old != c && old.get().isFinishing()) { stack.remove(old); if (!stopped.remove(old.get())) old.stop(); old.destroy(); }
@@ -394,6 +410,8 @@ final class ActivityTask {
                 }
             }
             System.out.println("[apklayer] finished " + top.getClass().getName() + " depth=" + stack.size());
+            String returnsTo = ((ShadowHostActivity) Shadow.extract(top)).returnsTo;
+            if (returnsTo != null && HubActivityClient.enabled()) HubClient.current().raiseApp(returnsTo);
             if (!stack.isEmpty()) {
                 ActivityController<? extends Activity> c = stack.peek();
                 if (stopped.remove(c.get())) restart(c);

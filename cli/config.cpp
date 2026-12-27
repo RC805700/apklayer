@@ -18,13 +18,16 @@ const Setting kSettings[] = {
     {"gles-claim", "APKLAYER_GLES_OVERRIDE", "choice", "auto", "auto,off", "", "OpenGL ES 3.2 claim",
      "auto: apps are told OpenGL ES 3.2 where the host driver is older but copes; off: the driver's own version", false},
     {"gles-angle", "APKLAYER_GLES_ANGLE", "choice", "auto", "auto,off,on", "", "GLES ANGLE",
-     "auto: prefer ANGLE on NVIDIA; on: prefer ANGLE on the selected GPU; off: native GLES. ANGLE uses its OpenGL ES backend when Vulkan is off or unavailable. Applies at next instance start", false},
+     "auto, off: the GPU driver's own GLES; on: ANGLE on the selected GPU. ANGLE uses its OpenGL ES backend when Vulkan is off or unavailable. Applies at next instance start", false},
     {"vulkan", "APKLAYER_VULKAN_PRESENT", "choice", "auto", "auto,off,on", "off=0,on=1", "Vulkan",
      "auto: Vulkan for apps where the host can present; off: none; on: also where the probe finds no device", true},
     {"aot", "APKLAYER_AOT", "choice", "on", "on,off", "", "Ahead-of-time cache",
      "on: the app JVMs start from an AOT cache (JDK 25); off: the class data cache only", false},
     {"jvm-mem", "APKLAYER_JVM_MEM", "choice", "tuned", "tuned,default", "", "JVM memory",
      "tuned: apklayer's heap and compiler sizing; default: the JVM's own", true},
+    {"game-memory", "APKLAYER_GAME_MEMORY", "choice", "auto", "auto,on,off", "", "Free memory while gaming",
+     "auto: while a game runs (game mode, or an app with a known game engine), no spare process is kept ready for the next app: about 150 MB less, "
+     "and an app opened beside the game starts 1-3 s slower; on: also for this app; off: never", true},
     {"jvm-compiler", "APKLAYER_JIT", "choice", "c1", "c1,c2", "", "JVM compiler",
      "c1: C1 only, the quickest start and least memory; c2: the app's hot Java code is also compiled by C2 (2-2.6x faster once warm, for a "
      "long-running app with heavy Java work), at the cost of a slower start (~15%), 35-65 MB more memory and more compiler CPU. From the app's next start", true},
@@ -92,7 +95,9 @@ void applySettings(const std::string& package) {
         bool own = colon != std::string::npos;
         if (own ? name.compare(0, colon, package) != 0 : !package.empty()) continue;  // the global ones were exported when the command started
         const Setting* s = find(own ? name.substr(colon + 1) : name);
-        if (s && !exported(*s, value).empty()) setenv(s->env, exported(*s, value).c_str(), own);
+        if (!s) continue;
+        if (!exported(*s, value).empty()) setenv(s->env, exported(*s, value).c_str(), own);
+        else if (own) unsetenv(s->env);  // the app's own value is the default: over the global one too
     }
 }
 

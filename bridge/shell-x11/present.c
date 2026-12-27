@@ -24,6 +24,23 @@ static struct pending pending[64];
 static uint32_t serial_next = 1;
 static xcb_gcontext_t gc;
 
+/* Buffer buf goes back to the app: once for each frame it sent (dbuf_held). */
+void window_dmabuf_release(struct window *w, int buf)
+{
+    if (!w || buf < 0 || buf >= DBUF_MAX || !(w->dbuf_held & (1u << buf))) return;
+    w->dbuf_held &= ~(1u << buf);
+    send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, buf }, 2);
+}
+
+static void release_app(struct window *w, int release_msg, int buf)
+{
+    if (!w || !release_msg) return;
+    if (release_msg == MSG_DMABUF_RELEASE) {
+        if (buf >= 0 && fgwin_holds(w, buf)) return;  /* frame generation still reads it: it releases when done */
+        window_dmabuf_release(w, buf);
+    } else send_msg(w->client, release_msg, (int32_t[]){ w->id, buf }, 2);
+}
+
 static xcb_gcontext_t get_gc(void)
 {
     if (!gc) {
@@ -64,7 +81,7 @@ void present_complete(uint32_t serial, uint64_t ust)
             memset(&pending[i], 0, sizeof *pending);
             if (p.pixmap) xcb_free_pixmap(xc, p.pixmap);
             if (p.slot >= 0) sharpen_win_slot_released(p.w, p.slot);
-            else if (p.w && p.release_msg) send_msg(p.w->client, p.release_msg, (int32_t[]){ p.w->id, p.buf }, 2);
+            else if (p.w && p.release_msg) release_app(p.w, p.release_msg, p.buf);
             return;
         }
 }
@@ -81,7 +98,7 @@ void present_forget_window(struct window *w)
             memset(&pending[i], 0, sizeof *pending);
             if (p.pixmap) xcb_free_pixmap(xc, p.pixmap);
             if (p.slot >= 0) sharpen_win_slot_released(p.w, p.slot);
-            else if (p.release_msg) send_msg(p.w->client, p.release_msg, (int32_t[]){ p.w->id, p.buf }, 2);
+            else if (p.release_msg) release_app(p.w, p.release_msg, p.buf);
         }
 }
 
@@ -124,7 +141,7 @@ static void present_pixmap(struct window *w, xcb_pixmap_t pixmap, int bw, int bh
     int cw, ch;
     window_pixels(w, &cw, &ch);
     if (!pixmap) {
-        if (release_msg) send_msg(w->client, release_msg, (int32_t[]){ w->id, buf }, 2);
+        if (release_msg) release_app(w, release_msg, buf);
         return;
     }
     if (bw <= 0 || bh <= 0 || bw != cw || bh != ch) {
@@ -144,7 +161,7 @@ static void present_pixmap(struct window *w, xcb_pixmap_t pixmap, int bw, int bh
         xcb_copy_area(xc, pixmap, w->xwin, get_gc(), 0, 0, 0, 0, (uint16_t)cw, (uint16_t)ch);
         xcb_flush(xc);
         if (temporary) xcb_free_pixmap(xc, pixmap);
-        if (release_msg) send_msg(w->client, release_msg, (int32_t[]){ w->id, buf }, 2);
+        if (release_msg) release_app(w, release_msg, buf);
     }
 }
 
@@ -244,6 +261,7 @@ void window_dmabuf_attach(struct window *w, int buf, const int32_t *damage)
  * (over filtered pictures or the app's own), else as it is (dmabuf.c window_dmabuf_show). */
 void window_dmabuf_show(struct window *w, int buf, const int32_t *damage)
 {
+    fgwin_rate(w, buf);                    /* a game at a whole multiple of the display's rate: its own frames go the plain way */
     if (sharpen_win_show(w, buf)) return;  /* the render filter: frame generation, when on, takes its pictures */
     if (fgwin_frame(w, buf)) return;
     window_dmabuf_attach(w, buf, damage);
@@ -253,6 +271,8 @@ void window_dmabuf_frame(struct window *w, const int32_t *m, const int *fds, int
 {
     int buf = m[1];
     if (buf < 0 || buf >= DBUF_MAX) return;
+    w->dbuf_held |= 1u << buf;
+    sharpen_win_new_frame(w, buf);
     if (nfds > 0) {
         xcb_pixmap_t p = 0;
         if (have_dri3) p = import_dri3(w, m, fds, nfds);
@@ -270,7 +290,7 @@ void window_dmabuf_frame(struct window *w, const int32_t *m, const int *fds, int
         sharpen_win_import(w, buf, m, fds, nfds);   /* dups what the filter keeps */
         window_dmabuf_show(w, buf, damage);
     } else if (nfds > 0) {
-        send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, buf }, 2);
+        window_dmabuf_release(w, buf);
     }
 }
 
@@ -298,6 +318,8 @@ void window_gralloc_frame(struct window *w, const int32_t *m, uint32_t len, cons
     (void)len;
     int buf = m[1];
     if (buf < 0 || buf >= DBUF_MAX) return;
+    w->dbuf_held |= 1u << buf;
+    sharpen_win_new_frame(w, buf);
     int32_t d[20] = { 0 };
     uint32_t fourcc = fourcc_from_android(m[5]);
     int bpp = fourcc == DRM_FORMAT_RGB565 ? 2 : 4;
@@ -321,7 +343,7 @@ void window_gralloc_frame(struct window *w, const int32_t *m, uint32_t len, cons
         if (have) sharpen_win_import(w, buf, d, fds, nfds);   /* dups what the filter keeps */
         window_dmabuf_show(w, buf, damage);
     } else if (nfds > 0) {
-        send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, buf }, 2);
+        window_dmabuf_release(w, buf);
     }
 }
 

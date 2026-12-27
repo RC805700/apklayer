@@ -73,49 +73,32 @@ std::string hostGles(const Layout& layout, const Env& env) {
     return version;
 }
 
-// Android 17's EGL loader searches /system/lib{,64} for the "angle" driver suffix. ANGLE ships with the package,
-// while Debian's Android runtime is unpacked per user; link the package-owned drivers into that runtime on demand.
-bool angleLibrariesAvailable(const Layout& layout, std::string& reason) {
-    std::string system = join(layout.native, "android-root/system");
-    std::string packaged = join(layout.angle, "angle/vendor");
+// Android 17's EGL loader looks for ANGLE as /system/lib{,64}/lib*_angle.so. The package's own set is chosen per process, by APKLAYER_ANGLE_LIBS (the path
+// layer, bridge/native/paths.c, and NativeLoader read it) and the linker's search path, never by links in the runtime: several builds share one runtime,
+// and a test build's links dangled there once its folder was gone. *packaged: that set's directory, "" where the runtime's own copies serve (an arm64
+// package or a build without ANGLE). Returns the linker's search path, "" with *reason when neither has every library.
+std::string angleLibraryPath(const Layout& layout, std::string* packaged, std::string* reason) {
     static const char* libs[] = {"libEGL_angle.so", "libGLESv1_CM_angle.so", "libGLESv2_angle.so"};
-    bool packageHasAll = true, runtimeHasAll = true;
 #if defined(__aarch64__)
     static const char* abis[] = {"lib64"};  // no 32-bit guests on arm64
 #else
     static const char* abis[] = {"lib64", "lib"};
 #endif
-    for (const char* abi : abis)
-        for (const char* name : libs) {
-            packageHasAll = packageHasAll && exists(join(join(packaged, std::string(abi) + "/egl"), name));
-            runtimeHasAll = runtimeHasAll && exists(join(join(system, abi), name));
+    auto complete = [&](const std::string& root, const std::string& below) {  // exists follows links: another build's dangling one is no library
+        std::string path;
+        for (const char* abi : abis) {
+            const std::string dir = join(root, abi + below);
+            for (const char* name : libs) if (!exists(join(dir, name))) return std::string();
+            path += (path.empty() ? "" : ":") + dir;
         }
-    // Without the package's ANGLE (an arm64 package, a build without it) the runtime's own copies serve.
-    if (!packageHasAll) {
-        if (runtimeHasAll) return true;
-        reason = "missing packaged ANGLE library under " + packaged;
-        return false;
-    }
-    // The package's ANGLE always wins: each runtime entry becomes a link to it, replacing a copy a runtime brought (a Meson install with
-    // android_runtime=true, an older bundle) or a link to elsewhere, so a package update's ANGLE reaches apps at their next start.
-    for (const char* abi : abis) {
-        std::string dir = join(system, abi);
-        makeDirs(dir);
-        for (const char* name : libs) {
-            std::string path = join(dir, name), target = join(join(packaged, std::string(abi) + "/egl"), name);
-            char current[4096];
-            ssize_t n = readlink(path.c_str(), current, sizeof(current) - 1);
-            if (n > 0 && std::string(current, n) == target) continue;
-            std::string temp = path + ".apklayer-link";
-            unlink(temp.c_str());
-            if (symlink(target.c_str(), temp.c_str()) != 0 || rename(temp.c_str(), path.c_str()) != 0) {
-                unlink(temp.c_str());
-                reason = "cannot link packaged ANGLE library " + path;
-                return false;
-            }
-        }
-    }
-    return true;
+        return path;
+    };
+    const std::string vendor = join(layout.angle, "angle/vendor");
+    std::string path = complete(vendor, "/egl");
+    *packaged = path.empty() ? "" : vendor;
+    if (path.empty()) path = complete(join(layout.native, "android-root/system"), "");
+    if (path.empty()) *reason = "missing packaged ANGLE library under " + vendor;
+    return path;
 }
 
 // Vulkan presentation (VK_ANDROID_native_buffer in aosp/hals/graphics/vulkan/Driver.cpp) where the host has a GPU device that imports dma-bufs:
@@ -261,6 +244,9 @@ static std::string vulkanDriverLines(const std::string& lib) {
         std::string name = "vulkan." + deviceProperty(key) + ".so", path = "/vendor/" + lib + "/hw/" + name;
         if (name.size() > 10 && exists(path)) lines += name + " " + path + "\n";
     }
+    // a gralloc 5 vendor's stable-C mapper (mapper.<name>.so), which libui loads by its bare name the same way
+    for (const std::string& f : listDir("/proc/self/root/vendor/" + lib + "/hw"))
+        if (f.rfind("mapper.", 0) == 0 && f.size() > 10 && f.compare(f.size() - 3, 3, ".so") == 0) lines += f + " /vendor/" + lib + "/hw/" + f + "\n";
     return lines;
 }
 
@@ -293,6 +279,15 @@ static void deviceGraphicsEnv(const Instance& instance, Env& env, const std::str
               "# graphics = device: Android's own EGL loader and GLES (the device's driver), not apklayer's host EGL\n"
               "libEGL.so libEGL.so\nlibGLESv1_CM.so libGLESv1_CM.so\nlibGLESv2.so libGLESv2.so\nlibGLESv3.so libGLESv3.so\n" + vulkanDriverLines(lib));
     env["XDG_DATA_DIRS"] = prepend(share, env["XDG_DATA_DIRS"]);
+}
+
+// frame generation is on in the settings, for every app or for some (cli/run.cpp reads which)
+static bool framegenOn(const Instance& instance) {
+    for (const std::string& line : split(readFile(join(instance.root, "settings")).value_or(""), '\n')) {
+        size_t eq = line.find('=');
+        if (eq != std::string::npos && (line.compare(0, eq, "framegen") == 0 || line.compare(0, 9, "framegen.") == 0) && line.substr(eq + 1) != "off" && eq + 1 < line.size()) return true;
+    }
+    return false;
 }
 
 NativeEnv nativeEnv(const Layout& layout, const Instance& instance) {
@@ -352,6 +347,7 @@ NativeEnv nativeEnv(const Layout& layout, const Instance& instance) {
     env.erase("APKLAYER_ANGLE_ACTIVE");
     env.erase("APKLAYER_ANGLE_DEVICE");
     env.erase("APKLAYER_ANGLE_GLES");
+    env.erase("APKLAYER_ANGLE_LIBS");
     for (const std::string& dir : split(getenvOr("XDG_DATA_DIRS", "/usr/local/share:/usr/share"), ':'))
         if (dir != runtimeShare && dir != angleShare) dataDirs += ":" + dir;
     if (deviceGraphics(layout, instance)) deviceGraphicsEnv(instance, env, layout.java.empty() ? "lib64" : "lib");  // a layout with its own JVM: the 32-bit one
@@ -399,30 +395,19 @@ NativeEnv nativeEnv(const Layout& layout, const Instance& instance) {
     }
     std::string angleMode = getenvOr("APKLAYER_GLES_ANGLE", "auto");
     if (angleMode != "auto" && angleMode != "on" && angleMode != "off") die("APKLAYER_GLES_ANGLE: auto, on, or off");
-    bool nvidiaGpu = gpu && gpu->vendorDevice.rfind("10de:", 0) == 0;
-    bool useAngle = angleMode == "on" || (angleMode == "auto" && nvidiaGpu);
+    const bool useAngle = angleMode == "on";  // auto: the driver's own GLES, on NVIDIA too (owner, 2026-12-26)
     // graphics = device: ANGLE needs the host Vulkan/EGL plumbing (HAL buffer transfers, the compositor's host EGL), which the device's own
-    // gralloc/Mali do not have. Only an explicit "on" runs ANGLE's Vulkan backend straight on the vendor's Vulkan driver (Android-target libraries only).
-    const bool angleDevice = useAngle && angleMode == "on" && deviceGraphics(layout, instance);
-    if (useAngle && !angleDevice && deviceGraphics(layout, instance)) {
-        fprintf(stderr, "apklayer: ANGLE GLES needs the host graphics provider; using the device GLES driver (gles-angle=on tries ANGLE on the device's Vulkan)\n");
-        useAngle = false;
-    }
+    // gralloc/Mali do not have: ANGLE's Vulkan backend runs straight on the vendor's Vulkan driver (Android-target libraries only).
+    const bool angleDevice = useAngle && deviceGraphics(layout, instance);
     // ANGLE uses its GLES backend when usable Vulkan presentation isn't detected.
     bool venus = false;
     std::string vulkan = hostVulkanStaged && !vulkanDisabled ? hostVulkan(layout, env, &venus) : "";
-    if (useAngle && !angleDevice && vulkan.empty() && !exists(join(l, "libapklayer_egl.so"))) {
-        if (angleMode == "on") die("ANGLE's GLES backend needs libapklayer_egl.so");
-        fprintf(stderr, "apklayer: ANGLE's GLES backend needs libapklayer_egl.so; using native GLES\n");
-        useAngle = false;
-    }
+    const std::string hostAngleEgl = getenvOr("APKLAYER_ANGLE_HOST_EGL", join(layout.angle, "angle/host/libEGL_angle.so"));
+    if (useAngle && !angleDevice && vulkan.empty() && !exists(join(l, "libapklayer_egl.so"))) die("ANGLE's GLES backend needs libapklayer_egl.so");
+    std::string anglePath, anglePackaged;
     if (useAngle) {
         std::string reason;
-        if (!angleLibrariesAvailable(layout, reason)) {
-            if (angleMode == "on") die("ANGLE GLES libraries are not installed (" + reason + ")");
-            fprintf(stderr, "apklayer: ANGLE GLES libraries are unavailable (%s); using native GLES\n", reason.c_str());
-            useAngle = false;
-        }
+        if (anglePath = angleLibraryPath(layout, &anglePackaged, &reason); anglePath.empty()) die("ANGLE GLES libraries are not installed (" + reason + ")");
     }
     if (!vulkan.empty()) {
         if (size_t sp = vulkan.find(' '); sp != std::string::npos) env["APKLAYER_VULKAN_LEVEL"] = vulkan.substr(sp + 1), vulkan.resize(sp);
@@ -441,7 +426,6 @@ NativeEnv nativeEnv(const Layout& layout, const Instance& instance) {
         env["ANGLE_FEATURE_OVERRIDES_ENABLED"] = "exposeES32ForTesting";
     } else if (angleVulkan) {
         env["APKLAYER_ANGLE_ACTIVE"] = "1";
-        std::string hostAngleEgl = getenvOr("APKLAYER_ANGLE_HOST_EGL", join(layout.angle, "angle/host/libEGL_angle.so"));
         if (!exists(hostAngleEgl)) die("ANGLE GLES buffer transfers need the Linux ANGLE library at " + hostAngleEgl);
         env["APKLAYER_ANGLE_HOST_EGL"] = hostAngleEgl;
         env["ANGLE_FEATURE_OVERRIDES_ENABLED"] = "exposeES32ForTesting";
@@ -460,16 +444,19 @@ NativeEnv nativeEnv(const Layout& layout, const Instance& instance) {
         // The app's Vulkan setting can differ from the stack's. Pass the backend through
         // to Bionic's app environment, where ANGLE can use it for this process.
         env["ANGLE_DEFAULT_PLATFORM"] = angleVulkan ? "vulkan" : "gl";
+        // With frame generation on, a game's long render pass goes to the GPU in pieces of so many ms (patches/angle 0009; NVIDIA only, ANGLE sees to that):
+        // NVIDIA lets the compositor and the generated pictures in between them. Here and not at the launch: a warm spare is the app's process too
+        if (angleVulkan && !env.count("ANGLE_SPLIT_RENDER_PASS_MS") && framegenOn(instance)) env["ANGLE_SPLIT_RENDER_PASS_MS"] = "2";
         auto& passthrough = env["APKLAYER_GUEST_ENV_PASSTHROUGH"];
         const auto names = split(passthrough, ',');
-        for (const char* name : {"ANGLE_DEFAULT_PLATFORM", "ANGLE_FEATURE_OVERRIDES_ENABLED", "ANGLE_FEATURE_OVERRIDES_DISABLED"}) {
+        for (const char* name : {"ANGLE_DEFAULT_PLATFORM", "ANGLE_FEATURE_OVERRIDES_ENABLED", "ANGLE_FEATURE_OVERRIDES_DISABLED", "ANGLE_SPLIT_RENDER_PASS_MS"}) {
             if (env.count(name) && std::find(names.begin(), names.end(), name) == names.end())
                 passthrough = name + (passthrough.empty() ? std::string() : "," + passthrough);
         }
         // Android's EGL loader asks for /system/lib{,64}/lib*_angle.so, but bionic_translation
-        // opens libraries on the host filesystem. Add the runtime's mapped system dirs explicitly.
-        std::string androidSystem = join(layout.native, "android-root/system");
-        env["BIONIC_LD_LIBRARY_PATH"] = join(androidSystem, "lib64") + ":" + join(androidSystem, "lib") + ":" + env["BIONIC_LD_LIBRARY_PATH"];
+        // opens libraries on the host filesystem. Add their directories explicitly.
+        if (!anglePackaged.empty()) env["APKLAYER_ANGLE_LIBS"] = anglePackaged;
+        env["BIONIC_LD_LIBRARY_PATH"] = anglePath + ":" + env["BIONIC_LD_LIBRARY_PATH"];
         std::string vendorLib = layout.java.empty() ? "lib64" : "lib";
         if (!angleDevice)  // graphics = device already set it, with the vendor's VNDK dirs the Mali driver's dependencies need
             env["BIONIC_VENDOR_LD_LIBRARY_PATH"] = "/vendor/" + vendorLib + ":/vendor/" + vendorLib + "/egl:/vendor/" + vendorLib + "/hw";
@@ -491,7 +478,8 @@ NativeEnv nativeEnv(const Layout& layout, const Instance& instance) {
         fprintf(stderr, "apklayer: ANGLE GLES enabled (%s backend, %s)\n", angleVulkan ? "Vulkan" : "OpenGL ES",
                 gpu ? gpu->node.c_str() : "automatic GPU");
     }
-    std::string gles = angleVulkan ? "3.2" : hostGles(layout, env);
+    // graphics = device: the version is the device's ro.opengles.version, and eglinfo here would probe libhybris (Droidian's segfaults, on every launch)
+    std::string gles = angleVulkan ? "3.2" : deviceGraphics(layout, instance) ? "" : hostGles(layout, env);
     if (size_t sp = gles.find(' '); sp != std::string::npos) gles.resize(sp), env["APKLAYER_GLES_AEP"] = "1";
     if (useAngle && !angleVulkan) {
         // ANGLE's GL renderer caps GLES at 3.1 even on a host GLES 3.2 driver.
@@ -524,7 +512,10 @@ std::vector<std::string> hostJvmArgs(const Layout& l, const Instance& inst, Nati
                                   // memory of the always-on JVMs (docs/history/PLAN-2026-11-10.md "app start speed on phones" 8): SerialGC never shrinks below the initial heap
                                   // (1/64 of RAM: 90 MB on a 6 GB phone, ~45 MB live in the hub), and the Android natives' freed malloc stays in glibc's
                                   // arenas (a trim gave back 3-25 MB a JVM). Measured on the phone: no slower start
-                                  "-XX:InitialHeapSize=32m", "-XX:TrimNativeHeapInterval=60000",
+                                  // 64m and not the earlier 32m: an app's young generation was ~10 MB and collected every 100 ms while it drew (haydn, F-Droid's
+                                  // first 17 s: 62 pauses 0.9 s -> 42 pauses 0.63 s, +8 MB RSS). MetaspaceSize: the default 21m was crossed twice while an app
+                                  // opened its first screens, each a full collection of 100-170 ms; a threshold only, nothing is committed for it
+                                  "-XX:InitialHeapSize=64m", "-XX:MetaspaceSize=128m", "-XX:TrimNativeHeapInterval=60000",
                                   // no /tmp/hsperfdata_<user>/<pid> per JVM (a 32 KB file written while it runs; jstat/jps only, jcmd <pid> needs none)
                                   "-XX:-UsePerfData",
                                   // a JVM defines ~5400 framework classes at start: with the default 32K buckets the symbol lookups of their constant pools
@@ -550,11 +541,10 @@ std::vector<std::string> hostJvmArgs(const Layout& l, const Instance& inst, Nati
         long long ramMb = pages > 0 && pageSize > 0 ? static_cast<long long>(pages) * pageSize / (1 << 20) : 4096;
         // the shrink policy is tight (keep 20-30% free) to hold the PSS down on the phones. On a RAM-rich host (>= 8 GB: desktops, laptops) that tightness
         // only made allocation-heavy apps thrash GC: the Play Store's home feed took 115 young GCs (one every ~275 ms), each stop-the-world pause freezing
-        // its main thread until the compositor marked the window unresponsive (mp100, CachyOS, 2026-12-17). There keep more free heap and widen the young
-        // generation (MaxHeapFreeRatio=70 et al.: 115 GCs -> a handful), no -Xms so a light JVM commits nothing extra; the phones (docs/PLAN.md) are unchanged
+        // its main thread until the compositor marked the window unresponsive (mp100, CachyOS, 2026-12-17). There keep more free heap
+        // (MaxHeapFreeRatio=70: 115 GCs -> a handful), no -Xms so a light JVM commits nothing extra; the phones (docs/PLAN.md) are unchanged
         if (ramMb >= 8192)
-            a.insert(a.begin() + 1, {"-XX:+UnlockExperimentalVMOptions", "-XX:-ShrinkHeapInSteps", "-XX:MinHeapFreeRatio=40", "-XX:MaxHeapFreeRatio=70", "-XX:CICompilerCount=2",
-                                     "-XX:G1NewSizePercent=30", "-XX:G1MaxNewSizePercent=40", "-XX:+DisableExplicitGC"});
+            a.insert(a.begin() + 1, {"-XX:+UnlockExperimentalVMOptions", "-XX:-ShrinkHeapInSteps", "-XX:MinHeapFreeRatio=40", "-XX:MaxHeapFreeRatio=70", "-XX:CICompilerCount=2", "-XX:+DisableExplicitGC"});
         else
             a.insert(a.begin() + 1, {"-XX:-ShrinkHeapInSteps", "-XX:MinHeapFreeRatio=20", "-XX:MaxHeapFreeRatio=30", "-XX:CICompilerCount=2"});
         // (3) a heap limit: the JVM's default is a quarter of the RAM (8 GB a JVM on a 32 GB PC), so a leaking app grew until the machine swapped. Apps

@@ -271,6 +271,11 @@ run = ["python3 -u tests/vm/ui.py"]
 apps = ["hello-a11y"]
 run = ["env DISPLAY=:71 GSETTINGS_BACKEND=memory dbus-run-session -- env -u DISPLAY python3 -u tests/vm/a11y.py"]
 
+[a11y-sandbox]  # the same with the app sandboxed: the helper runs through apklayerd for its own package only
+optional = true  # needs tools/host-setup/sandbox.sh once, as the sandbox group
+apps = ["hello-a11y"]
+run = ["env DISPLAY=:71 GSETTINGS_BACKEND=memory APKLAYER_SANDBOX=1 dbus-run-session -- env -u DISPLAY python3 -u tests/vm/a11y.py"]
+
 [a11y-orca]
 # the real Orca (Ubuntu's package) in its own D-Bus session and Xvfb :72 (the script starts both; :72 names its accessibility socket), settings and speech in a temp dir: it finds the app by itself, speaks the focused button, field and label (Orca's debug log "SPEECH OUTPUT"), the field's text and caret moves
 apps = ["hello-a11y"]
@@ -394,7 +399,7 @@ run = ["python3 -u tests/vm/units.py"]
 apps = ["hello-push", "hello-pushgms"]
 run = ["python3 -u tests/vm/push.py push", "python3 -u tests/vm/push.py alarm", "python3 -u tests/vm/push.py job", "python3 -u tests/vm/push.py jobs",
        "python3 -u tests/vm/push.py retry", "python3 -u tests/vm/push.py boot",
-       "python3 -u tests/vm/push.py autostart"]
+       "python3 -u tests/vm/push.py autostart", "python3 -u tests/vm/push.py idle-stop"]
 
 [jobs]
 # the platform JobScheduler (hello-jobs): immediate, minimum latency, deadline, periodic listed and cancelled, network ANY, reschedule with backoff, a persisted job of a closed app
@@ -444,6 +449,19 @@ run = ["python3 -u tests/vm/window-geometry.py"]
 needs = ["com.android.test.uibench"]
 run = ["python3 -u tests/vm/fullscreen.py", "python3 -u tests/vm/fullscreen.py --mobile", "python3 -u tests/vm/fullscreen-key.py"]
 
+[window-open]  # how a window opens (`apklayer settings` window-open: normal, maximized, fullscreen): the shell and the display client alone under a headless KWin of its own
+optional = true
+run = ["python3 -u tests/vm/window-open.py"]
+
+[framegen-window]  # frame generation in the real shell under a headless KWin of its own: a GPU-drawn moving pattern, buffer waits, picture intervals, the picture on screen
+optional = true
+alone = true  # it measures timing
+run = ["python3 -u tests/vm/framegen-window.py"]
+
+[gl-split]  # ANGLE on NVIDIA: a render pass submitted in pieces (patches/angle 0009) draws the same pictures; a Linux ANGLE built with the patch: tests/vm/gl-split.py <dir>
+optional = true
+run = ["python3 -u tests/vm/gl-split.py"]
+
 [render-scale]  # the per-app render scale of a fullscreen game (APKLAYER_RENDER_SCALE, settings render-scale[.<package>])
 needs = ["com.android.test.uibench"]
 run = ["python3 -u tests/vm/render-scale.py"]
@@ -452,7 +470,7 @@ run = ["python3 -u tests/vm/render-scale.py"]
 run = ["python3 -u tests/vm/sharpen.py"]
 
 
-[evalfilter]  # the render filter yardstick (docs/FILTER-EVAL.md): the synthetic corpus at 35/50/75%, bilinear vs the FSR 1 pipeline; fails when FSR 1 is not above bilinear on smooth and 3D tiles
+[evalfilter]  # the render filter yardstick (docs/FILTER-EVAL.md): the synthetic corpus at 60/75%; fails when SGSR 1 is below bilinear on the text, UI, smooth or 3D score (3D PSNR: more than 0.4 dB below, evalfilter.py CHECKED)
 run = ["python3 -u tests/vm/evalfilter.py --check"]
 
 [decoration]
@@ -759,7 +777,7 @@ run = ["tests/vm/newpipe-media.sh"]
 optional = true  # needs tools/host-setup/sandbox.sh once (uidmap, subordinate ids, the AppArmor profile, render nodes)
 apps = ["hello-sandbox"]
 needs = ["com.android.providers.settings"]  # the isolated service's Settings.Secure read (SSAID) goes to the real SettingsProvider
-run = ["tests/vm/sandbox.sh", "g++ -std=c++20 tests/native/nvidia-modprobe.cpp -o /tmp/nvidia-modprobe-$APKLAYER_INSTANCE && /tmp/nvidia-modprobe-$APKLAYER_INSTANCE; r=$?; rm -f /tmp/nvidia-modprobe-$APKLAYER_INSTANCE; exit $r"]  # the second: the NVIDIA node -> nvidia-modprobe arguments of the broker
+run = ["tests/vm/sandbox.sh", "tests/vm/shell-hello.py", "tests/vm/sandbox-shield.sh", "STORE=1 tests/vm/sandbox-shield.sh", "CHAIN=1 tests/vm/sandbox-shield.sh", "g++ -std=c++20 tests/native/nvidia-modprobe.cpp -o /tmp/nvidia-modprobe-$APKLAYER_INSTANCE && /tmp/nvidia-modprobe-$APKLAYER_INSTANCE; r=$?; rm -f /tmp/nvidia-modprobe-$APKLAYER_INSTANCE; exit $r"]  # the second: the NVIDIA node -> nvidia-modprobe arguments of the broker
 
 [otr2-probe]
 # the same with the window scale changed while the game runs (100 -> 200 -> 100 %), tap and click
@@ -877,6 +895,26 @@ run = ["python3 -u tests/vm/progressbar.py"]
 apps = ["hello-input"]
 run = ["python3 -u tests/vm/fkeys.py"]
 
+[appprocess]
+# <application android:process> names the main process: activity and services share it (HostProcessName.of)
+apps = ["hello-appprocess"]
+run = ["tests/vm/appprocess.sh"]
+
+[earlystorage]
+# the shared storage's directory and state in Application.attachBaseContext, "unknown" for a path on no volume
+apps = ["hello-earlystorage"]
+run = ["tests/vm/earlystorage.sh"]
+
+[nsc]
+# the app's network_security_config in the default trust manager a content provider and Application.onCreate take, component hosts too; another private CA stays refused
+apps = ["hello-nsc"]
+run = ["tests/vm/nsc.sh"]
+
+[density]
+# the display's density before an app's window is configured: attachBaseContext, a configuration copied there, onCreate, a process without a window
+apps = ["hello-density"]
+run = ["tests/vm/density.sh"]
+
 [cipher]
 # a Cipher works again after a failed decrypt (Conscrypt overlay OpenSSLEvpCipher; Gameloft's licence check)
 apps = ["hello-cipher"]
@@ -971,7 +1009,7 @@ run = ["python3 -u tests/vm/android-auto-audio.py"]
 apps = []
 run = ["python3 -u tests/x11/native.py"]
 
-[x11]  # apklayer on an X11 desktop with no Wayland compositor: private Xvfb + openbox, the nested weston (cli/nested.cpp, docs/X11.md); skips without Xvfb/openbox/xdotool/weston
+[x11]  # apklayer on an X11 desktop with no Wayland compositor: private Xvfb + openbox, 12to11 (cli/nested.cpp, docs/X11.md); skips without Xvfb/openbox/xdotool/12to11
 apps = ["hello-input", "hello-clip"]
 run = ["python3 -u tests/vm/x11.py"]
 

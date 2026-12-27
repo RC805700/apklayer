@@ -77,6 +77,9 @@ final class HubActivityManager implements InvocationHandler {
                 return pendingIntent((Integer) args[0], (String) args[1], (String) args[4], (Integer) args[5], (Intent[]) args[6], (String[]) args[7], (Integer) args[8], (Bundle) args[9]);
             case "getIntentSender": // (type, package, token, resultWho, requestCode, intents[], resolvedTypes[], flags, options, userId)
                 return pendingIntent((Integer) args[0], (String) args[1], (String) args[3], (Integer) args[4], (Intent[]) args[5], (String[]) args[6], (Integer) args[7], (Bundle) args[8]);
+            case "forceStopPackage": // (package, userId)
+                HubClient.current().packageOp("force-stop", (String) args[0], null);
+                return null;
             case "cancelIntentSender": {
                 IBinder sender = ((android.content.IIntentSender) args[0]).asBinder();
                 HubProtocol.call(binder(), HubProtocol.DESCRIPTOR, HubProtocol.PI_CANCEL, request -> request.writeStrongBinder(sender), reply -> null);
@@ -102,6 +105,8 @@ final class HubActivityManager implements InvocationHandler {
                 }, reply -> null);
                 return null;
             }
+            case "getConfiguration": // the device's configuration is this app's (Settings' Language page reads the system locales from it)
+                return new android.content.res.Configuration(org.robolectric.RuntimeEnvironment.getApplication().getResources().getConfiguration());
             default:
                 if (original == null) return defaultValue(method.getReturnType());
                 try { return method.invoke(original, args); }

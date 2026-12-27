@@ -430,6 +430,7 @@ void window_destroy(struct window *w)
         if (pointer_focus == w) pointer_focus = NULL;
         if (keyboard_focus == w) keyboard_focus = NULL;
     }
+    fgwin_destroy(w);         /* frame generation releases its held buffers and state first */
     sharpen_win_destroy(w);   /* its helper threads and slots before the buffers they read */
     for (int i = 0; i < DBUF_MAX; i++)
         if (w->dbufs[i].pixmap) xcb_free_pixmap(xc, w->dbufs[i].pixmap);

@@ -39,6 +39,7 @@ struct apklayer_display {
     _Atomic uint32_t refresh_mhz;
     _Atomic int closing;
     uint8_t sent[SLOTS]; /* the slot's buffer was sent to the shell */
+    uint32_t sent_w, sent_h; /* the size of the dmabufs the shell knows (it drops the others when one of a new size arrives) */
     int headless;
     void (*_Atomic configure_fn)(void *, int32_t, int32_t, int32_t, int32_t);
     _Atomic(void *) configure_user;
@@ -234,9 +235,11 @@ static struct apklayer_display *display_open(const char *name, uint32_t width, u
     send_msg(d, MSG_HELLO, hello, (uint32_t)(4 + nl), NULL, 0);
     /* apklayer patch: the window's style (`apklayer settings` window-mode, cli/run.cpp), before the window, so it is created in it */
     const char *mode = getenv("APKLAYER_WINDOW_MODE"), *nb = getenv("APKLAYER_NAVBAR");  /* nb: the navigation bar on desktop windows: auto, on, off */
-    if ((mode && *mode) || (nb && *nb)) {
+    const char *op = getenv("APKLAYER_WINDOW_OPEN");  /* how the window opens (`apklayer settings` window-open): auto (the shell decides), normal, maximized, fullscreen */
+    if ((mode && *mode) || (nb && *nb) || (op && *op)) {
         if (!mode) mode = "auto";
-        int32_t wm[3] = { WINDOW_ID, !strcmp(mode, "mobile") ? 2 : !strcmp(mode, "desktop") ? 1 : 0, nb && !strcmp(nb, "on") ? 1 : nb && !strcmp(nb, "off") ? 2 : 0 };
+        int32_t wm[4] = { WINDOW_ID, !strcmp(mode, "mobile") ? 2 : !strcmp(mode, "desktop") ? 1 : 0, nb && !strcmp(nb, "on") ? 1 : nb && !strcmp(nb, "off") ? 2 : 0,
+                          op && !strcmp(op, "maximized") ? 1 : op && !strcmp(op, "fullscreen") ? 2 : op && !strcmp(op, "auto") ? 3 : 0 };
         send_msg(d, 15 /* MSG_WINDOW_MODE */, wm, sizeof wm, NULL, 0);
     }
     char create[12 + 2 + 64];
@@ -329,20 +332,24 @@ int apklayer_display_present(struct apklayer_display *d, int slot, const struct 
     if (slot < 0 || slot >= SLOTS) return -EINVAL;
     if (d->headless) return 0; /* no consumer takes ownership of an invisible primary's buffers */
     int32_t m[21] = { 0 };
-    /* apklayer patch: the render filter (`apklayer settings` render-filter sharp, cli/run.cpp): a flags word after the damage; a shell that does not know
+    /* apklayer patch: the render filter (`apklayer settings` render-filter, cli/run.cpp): a flags word after the damage; a shell that does not know
      * it (len 80) ignores it, one that does resamples a buffer that is not the window's pixels with the upscale pass (bridge/shell/sharpen.c) */
-    { static int filter = -1; if (filter < 0) { const char *e = getenv("APKLAYER_RENDER_FILTER"); filter = e && !strcmp(e, "off") ? 0 : e && !strcmp(e, "neural") ? 1 | (1 << 18) : e && !strcmp(e, "fast") ? 1 | (1 << 19) : 1;  /* bit 19: render-filter fast, the one-pass SGSR 1 filter (sharpen_fast.h; a shell without it runs FSR 1) */  /* bit 18: the neural upscaler (sharpen_nn.c) instead of FSR 1;   /* bit 0: FSR 1 on (on unless the value is off: an empty or unset one is FSR 1 too; the removed filters nis, sgsr, lanczos, anime4k, auto read as FSR 1);
+    { static int filter = -1; if (filter < 0) { const char *e = getenv("APKLAYER_RENDER_FILTER"); filter = !e || !*e || !strcmp(e, "off") ? 0 : !strcmp(e, "neural") ? 1 | (1 << 18) : 1 | (1 << 19);  /* bit 0: the filter on (off when unset or empty, the default), SGSR 1 (sharpen_fast.h) for every value but neural; bit 18: the neural upscaler (sharpen_nn.c); bit 19: SGSR 1 for an older shell, which ran FSR 1 without it (today's does not read it);
          * bits 1-10 and bit 17 are unused (once render-text, render-aa, render-calm: those settings are gone, anti-aliasing is always CMAA2 ultra) and bits 3-6 too (the mode and the phases) */
         const char *sh = getenv("APKLAYER_RENDER_SHARPNESS");  /* bits 11-13: 1 off, 2 low, 3 medium, 4 high (0: medium) */
         if (sh) filter |= (!strcmp(sh, "off") ? 1 : !strcmp(sh, "low") ? 2 : !strcmp(sh, "medium") ? 3 : !strcmp(sh, "high") ? 4 : 0) << 11;
-        const char *fg = getenv("APKLAYER_FRAMEGEN");  /* bits 14-16: frame-generation multiplier (2..4, 7 max: every refresh; 0 off; bridge/shell/framegen.c) */
-        if (fg) { int fn = !strcmp(fg, "max") ? 7 : atoi(fg); if ((fn >= 2 && fn <= 4) || fn == 7) filter |= fn << 14; }
+        const char *fg = getenv("APKLAYER_FRAMEGEN");  /* bits 14-16: frame-generation multiplier (2, 4, 6; 3 and 7, the old max, run as 4; 0 off; bridge/shell/framegen.c) */
+        if (fg) { int fn = !strcmp(fg, "max") ? 7 : atoi(fg); if ((fn >= 2 && fn <= 4) || fn == 6 || fn == 7) filter |= fn << 14; }
     } m[20] = filter; }
     m[0] = WINDOW_ID;
     m[1] = slot;
     m[2] = (int32_t)buf->fourcc;
     m[3] = (int32_t)buf->width;
     m[4] = (int32_t)buf->height;
+    /* The shell gives back and forgets every other buffer when one of a new size arrives (bridge/shell/dmabuf.c). A size that comes back within a few frames
+     * (maximized and restored at once, a drag to and fro) finds the producer's old buffers of it still in use: named without their fds, the shell knew
+     * none of them, released each frame unseen, and the window stood still until the next new buffer. */
+    if (buf->width != d->sent_w || buf->height != d->sent_h) memset(d->sent, 0, sizeof d->sent);
     m[5] = d->sent[slot] ? 0 : buf->num_planes;
     m[6] = (int32_t)(buf->modifier & 0xffffffff);
     m[7] = (int32_t)(buf->modifier >> 32);
@@ -351,6 +358,6 @@ int apklayer_display_present(struct apklayer_display *d, int slot, const struct 
     else { m[18] = (int32_t)buf->width; m[19] = (int32_t)buf->height; }
     if (!m[18] || !m[19]) { m[18] = (int32_t)buf->width; m[19] = (int32_t)buf->height; }
     int r = send_msg(d, MSG_DMABUF_FRAME, m, sizeof m, m[5] ? buf->fd : NULL, m[5]);
-    if (r == 0) d->sent[slot] = 1;
+    if (r == 0) { d->sent[slot] = 1; d->sent_w = buf->width; d->sent_h = buf->height; }
     return r;
 }

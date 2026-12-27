@@ -4,7 +4,7 @@ if is_variable('c_bio')
   bt_dir = fs.parent(c_bio.full_path())
   native_dl = dependency('dl')
   native_threads = dependency('threads')
-  foreach name : ['mutex-timedlock', 'pthread-entries', 'cond-destroy', 'cond-clock', 'fortify-read', 'attr-copy', 'attr-stack', 'attr-jvm-zones', 'strerror-r', 'app-uid', 'std-streams']
+  foreach name : ['mutex-timedlock', 'pthread-entries', 'cond-destroy', 'cond-clock', 'fortify-read', 'fortify-write', 'langinfo', 'attr-copy', 'attr-stack', 'attr-jvm-zones', 'strerror-r', 'app-uid', 'std-streams']
     test(name, executable(name + '-test', name + '.c', dependencies: [native_dl, native_threads], c_args: ['-Wno-unused-parameter', '-std=gnu17']),  # gnu17: pthread-entries casts dlsym results to int (*)() (a C23 compiler reads that as (void))
       args: [c_bio], env: ['LD_LIBRARY_PATH=' + bt_dir], suite: 'bionic', timeout: 30)
   endforeach
@@ -19,6 +19,16 @@ if is_variable('c_bio')
   test('plt-hook', executable('plt-hook-test', 'plt-hook.c', dependencies: [native_dl], export_dynamic: true),
     args: [dl_bio, 'libplt-hook-lib.so'], depends: plt_hook_lib, suite: 'bionic', timeout: 30,
     env: ['LD_LIBRARY_PATH=' + bt_dir, 'BIONIC_LD_LIBRARY_PATH=' + meson.current_build_dir()])
+  # a GL implementation's current context in bionic's TLS_SLOT_OPENGL, which glibc uses on x86_64 (0099; Pojav's bundled ANGLE)
+  if host_machine.cpu_family() == 'x86_64'
+    gl_tls_slot_lib = shared_module('gl-tls-slot-lib', 'gl-tls-slot-lib.c', link_args: ['-nostdlib'], c_args: ['-fno-stack-protector'])
+    test('gl-tls-slot', executable('gl-tls-slot-test', 'gl-tls-slot.c', dependencies: [native_dl, native_threads]),
+      args: [dl_bio], depends: gl_tls_slot_lib, suite: 'bionic', timeout: 30,
+      env: ['LD_LIBRARY_PATH=' + bt_dir, 'BIONIC_LD_LIBRARY_PATH=' + meson.current_build_dir()])
+    # RTLD_NOLOAD does not load an app's library (0103)
+    test('dlopen-noload', executable('dlopen-noload-test', 'dlopen-noload.c', dependencies: [native_dl]),
+      args: [dl_bio, gl_tls_slot_lib], depends: gl_tls_slot_lib, suite: 'bionic', timeout: 30, env: ['LD_LIBRARY_PATH=' + bt_dir])
+  endif
   # a CommonPool-style queue: no lost wakeup, with one-waiter signals and with 0015's broadcast
   cond_signal_test = executable('cond-signal-test', 'cond-signal.c', dependencies: [native_dl, native_threads])
   test('cond-signal', cond_signal_test, args: [c_bio], env: ['LD_LIBRARY_PATH=' + bt_dir, 'APKLAYER_COND_SIGNAL=1'], suite: 'bionic', timeout: 60)
@@ -26,8 +36,8 @@ if is_variable('c_bio')
   # the same with HWUI's future churn: per-task heap states with their own mutex and condition, made on first use, destroyed by the last user
   cond_churn_test = executable('cond-churn-test', 'cond-churn.c', dependencies: [native_dl, native_threads])
   test('cond-churn', cond_churn_test, args: [c_bio], env: ['LD_LIBRARY_PATH=' + bt_dir, 'APKLAYER_COND_SIGNAL=1'], suite: 'bionic', timeout: 60)
-  # dlsym's result cache, misses included, follows host dlopen/dlclose (0090)
   dlsym_cache_probe = shared_module('dlsym-cache-probe', 'dlsym-cache-probe.c')
+  # dlsym's result cache, misses included, follows host dlopen/dlclose (0090)
   test('dlsym-cache', executable('dlsym-cache-test', 'dlsym-cache.c', dependencies: [native_dl], export_dynamic: true),
     args: [dl_bio, dlsym_cache_probe], depends: dlsym_cache_probe, env: ['LD_LIBRARY_PATH=' + bt_dir], suite: 'bionic', timeout: 30)
   # bionic code's path functions through the path layer (paths.c, as the shim installs it)
@@ -39,6 +49,8 @@ endif
 # the path layer's LD_PRELOAD library (bridge/native/paths_preload.c): /storage mapped for the functions glibc does not route through open/stat
 if is_variable('apklayer_preload')
   test('path-layer', executable('path-layer-test', 'path-layer.c'), env: ['LD_PRELOAD=' + apklayer_preload.full_path()], suite: 'bionic', timeout: 30)
+  # several packages on one Android runtime, each with its own ANGLE (cli/env.cpp, paths.c): fake packages and runtimes, no GPU
+  test('angle-packages', find_program('angle-packages.sh'), args: [apklayer_cli, apklayer_preload], suite: 'bionic', timeout: 60)
   # the layer's cost per call, raw and as an app process: tests/native/path-bench.sh b/tests/native/path-bench <preload>
   executable('path-bench', 'path-bench.c')
   # the sandbox's file broker as the app's uid (tests/vm/sandbox.sh runs it in `apklayer sandbox-exec`)

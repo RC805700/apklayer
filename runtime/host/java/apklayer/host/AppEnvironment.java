@@ -129,7 +129,7 @@ final class AppEnvironment {
     private static FixedConfiguration configuration(boolean describing) {
         Config.Builder builder = new Config.Builder()
                 .setSdk(36)
-                .setQualifiers("w480dp-h800dp");
+                .setQualifiers(HostConfiguration.initialQualifiers());
         // Install-time labels/icons need package resources, not the app's startup code.
         if (describing) builder.setApplication(Application.class);
         Config config = builder.build();
@@ -219,6 +219,7 @@ final class AppEnvironment {
             }
         };
         org.robolectric.util.ReflectionHelpers.setStaticField(android.os.Environment.class, "sCurrentUser", userEnv);
+        if (System.getProperty("apklayer.package") != null) HostStorage.directories();
     }
 
     /**
@@ -374,12 +375,13 @@ final class AppEnvironment {
                     if (provider == null) provider = cls.getDeclaredConstructor().newInstance();
                     app.getPackageManager().setComponentEnabledSetting(new android.content.ComponentName(app, info.name),
                             PackageManager.COMPONENT_ENABLED_STATE_ENABLED, 0);
+                    // registered before attach: a provider reading its own authority in onCreate (SettingsProvider) must get itself, not a second
+                    // instance the resolver makes on the spot, which Settings' cache then keeps (a first start's boot settings went to it)
+                    for (String authority : info.authority.split(";")) org.robolectric.shadows.ShadowContentResolver.registerProviderInternal(authority, provider);
                     provider.attachInfo(app, info);
-                    for (String authority : info.authority.split(";")) {
-                        org.robolectric.shadows.ShadowContentResolver.registerProviderInternal(authority, provider);
-                        HubEndpoint.INSTALLED.put(authority, provider);
-                    }
+                    for (String authority : info.authority.split(";")) HubEndpoint.INSTALLED.put(authority, provider);
                 } catch (ReflectiveOperationException | RuntimeException | LinkageError e) {
+                    for (String authority : info.authority.split(";")) org.robolectric.shadows.ShadowContentResolver.registerProviderInternal(authority, null);
                     System.out.println("[apklayer] provider " + info.name + " not started: " + e);
                 }
             }
@@ -416,6 +418,22 @@ final class AppEnvironment {
         HostBattery.install(app); StartTrace.mark("runtime: HostBattery");
         // no doze on the desktop: an app is never held back by battery optimization
         org.robolectric.Shadows.shadowOf((android.os.PowerManager) app.getSystemService(android.content.Context.POWER_SERVICE)).setIgnoringBatteryOptimizations(app.getPackageName(), true);
+        if ((app.getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0) {
+            HostIconMask.install(app);
+            // Settings entries that lead nowhere here, hidden by the device's own switches: Wallpaper (the desktop's; its picker activity disabled)
+            // and "Unused apps" (no permission controller hibernates apps: app_hibernation's flag). Settings only: others may not write either
+            if (app.getPackageName().equals("com.android.settings")) {
+                app.getPackageManager().setComponentEnabledSetting(new android.content.ComponentName(app, "com.android.settings.Settings$WallpaperSettingsActivity"),
+                        PackageManager.COMPONENT_ENABLED_STATE_DISABLED, PackageManager.DONT_KILL_APP);
+                android.provider.DeviceConfig.setProperty("app_hibernation", "app_hibernation_enabled", "false", false);
+                // no screen saver is shipped: off, or Settings' Display page reads "On / null"
+                android.provider.Settings.Secure.putInt(app.getContentResolver(), "screensaver_enabled", 0);
+            }
+            // Robolectric's TimeManager throws until a configuration is set (Settings' Date & time page)
+            if (app.getSystemService(android.app.time.TimeManager.class) instanceof android.app.time.TimeManager time)
+                time.updateTimeZoneConfiguration(new android.app.time.TimeZoneConfiguration.Builder().setAutoDetectionEnabled(true).setGeoDetectionEnabled(false)
+                        .setNotificationsEnabled(true).setTimeZoneOffsetChangeNotificationsEnabled(true).build());
+        }
         HostStorage.install(app); StartTrace.mark("runtime: HostStorage");
         HostProviders.install(app);  // Android's security providers and TLS (Conscrypt); without it HostTrust's host-aware default trust manager (Chromium, X509TrustManagerExtensions)
         StartTrace.mark("runtime: HostProviders");

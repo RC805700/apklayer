@@ -321,6 +321,10 @@ int main(int argc, char **argv)
         int timeout = vsync_timeout();
         { int kt = keymap_timeout(); if (kt >= 0 && (timeout < 0 || kt < timeout)) timeout = kt; }   /* timed fingers of the key mapping */
         { int st = sharpen_win_timeout(); if (st >= 0 && (timeout < 0 || st < timeout)) timeout = st; }  /* the render filter's helper */
+        for (int i = 0; i < MAX_WINDOWS; i++) if (windows[i].client) {  /* frame generation's next wake and idle memory release */
+            int ft = fgwin_timeout(&windows[i]); if (ft >= 0 && (timeout < 0 || ft < timeout)) timeout = ft;
+            int fi = fgwin_idle_ms(&windows[i]); if (fi >= 0 && (timeout < 0 || fi < timeout)) timeout = fi;
+        }
         if (ime_timeout >= 0 && (timeout < 0 || ime_timeout < timeout)) timeout = ime_timeout;
         framecb_timeout(&timeout);   /* frame generation's next refresh */
         display_refresh_poll();

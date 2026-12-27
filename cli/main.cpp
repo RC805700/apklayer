@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstring>
 #include <set>
+#include <pwd.h>
 #include <sys/prctl.h>
 #include <unistd.h>
 
@@ -46,7 +47,7 @@ int usage() {
           "                         --system: a system app (FLAG_SYSTEM, not in the app drawer unless shown)\n"
           "  setup [--check] [--update] [--bundle <file|file://|URL>] [--microg | --gapps] [--fdroid]  first run and runtime updates in one command (the manager runs it):\n"
           "                         binder check, the Android runtime (releases.json; --bundle or APKLAYER_RUNTIME_BUNDLE offline), the device providers of a Halium\n"
-          "                         device (Ubuntu Touch: default instance \"ut\"), the system apps, optional microG and F-Droid; prints `step <id> <state> <detail>`\n"
+          "                         device (Ubuntu Touch), the system apps, optional microG and F-Droid; prints `step <id> <state> <detail>`\n"
           "                         lines; --check changes nothing\n"
           "  setup --move-data <dir>  move ~/.local/share/apklayer (runtimes, apps, instances) to <dir> on a bigger file system, a symlink in its place\n"
           "  keymap <package> list | clear | unset <key> | set tap|hold|swipe|joystick|look|stick|macro|pinch|toggle|auto ... | template <pkg> <name> | profile | export | import  the key mapping of a touch-only game (docs/KEYMAP.md)\n"
@@ -62,6 +63,7 @@ int usage() {
           "  launcher show|hide <package>  the app's launcher in the desktop's app drawer (system apps are hidden by default)\n"
           "  info <package>         the app's description, sizes and directories (key<TAB>value)\n"
           "  clear-data <package>   remove the app's files in this instance\n"
+          "  clear-cache <package>  remove its cache directories only\n"
           "  uninstall <package>    remove an app and its data\n"
           "  ime enable|disable <package>  let the app's input method be used (from the instance's next start)\n"
           "  screenshot <package|stack> <out.png>  PNG of the app's window as SurfaceFlinger composes it\n"
@@ -70,7 +72,9 @@ int usage() {
           "  stop [package]         stop the instance's Android services (apps end with them), or one app\n"
           "  instances              id, running, binder ready, root of every instance\n"
           "  instance create|remove <id>  make an instance (with the kernel binder: prints the setup it still needs) or remove it with its data\n"
+          "  instance wipe <id>     stop it and delete everything it saved (app data, files, settings); the instance and the installed apps stay\n"
           "  encrypt enable [--remove-plaintext]|unlock|lock|status|disable|remove-plaintext  app data, storage and /data in a gocryptfs (passphrase on stdin; docs/ENCRYPTED-DATA.md)\n"
+          "  instance idle-stop <id> [on|off]  stop the whole instance once no app is open (no notifications or background work until one is opened again)\n"
           "  instance autostart <id> [on [--no-start]|off]  always-on mode: a systemd user unit starts the instance (stack and hub) at login and keeps it up, its hub never\n"
           "                         exits when idle (background push, alarms, jobs); without on|off: prints the state\n"
           "  prop [list] | set KEY VALUE | unset KEY  the instance's Android property overrides (from its next start)\n"
@@ -82,7 +86,8 @@ int usage() {
           "                         manager's Settings page; list rows: key kind default value choices title help per-app own\n"
           "  settings [list] | set KEY VALUE | unset KEY  the instance's own values over the desktop's settings (night yes|no, accent #rrggbb,\n"
           "                         contrast high|normal, animations on|off, font-scale, locale, timezone, time-format 12|24,\n"
-          "                         window-mode[.<package>] auto|mobile|desktop, navbar auto|on|off, render-scale[.<package>] 30..200 (percent, every filter), render-filter[.<package>] sharp|sgsr1|neural|off (sharp: FSR 1, the default on a machine with a dedicated GPU; sgsr1: one SGSR 1 pass without anti-aliasing or temporal pass, a fraction of FSR 1's GPU time, the default where there is no dedicated GPU and the right pick for a weak one; off: the compositor's plain stretch; fast is the old name of sgsr1 and still works; the old names nis, sgsr, lanczos, anime4k and auto read as sharp; the Android-side anti-aliasing is always CMAA2 ultra before the upscale, SMAA ultra without OpenGL ES 3.1 compute, and no longer a setting: the old keys render-aa, render-calm and render-text are accepted and ignored), render-sharpness[.<package>] off|low|medium|high (FSR 1's RCAS strength: off none, low 1 stop weaker, medium 0.2 stops = the reference default, high the sharpest; default medium); all live in a running instance but render-scale (an app renders at that percent of its window) and render-filter (the shell's sharpening upscale of it), which apply at the app's next start\n"
+          "                         render-own.<package> on|off (on: the app's own render-*.<package> and framegen.<package> come before the global ones; off, the default: they are kept but not used),\n"
+          "                         window-mode[.<package>] auto|mobile|desktop, window-open[.<package>] auto|normal|maximized|fullscreen (an app's next start; auto, the default: maximized on an x86 PC and with a touchscreen), navbar auto|on|off, render-scale[.<package>] 30..200 (percent, every filter), render-filter[.<package>] sgsr1|neural|off (sgsr1: one SGSR 1 pass, light on the GPU; neural: a small network, heavier; off, the default: no upscaling or sharpening, the compositor's plain stretch; the old names fast, sharp, nis, sgsr, lanczos, anime4k and auto read as sgsr1; the old keys render-aa, render-calm and render-text are accepted and ignored), render-sharpness[.<package>] off|low|medium|high (the filter's sharpening: off the least, default medium; sgsr1 is at its most with medium, so high is the same there; only with a render-filter); all live in a running instance but render-scale (an app renders at that percent of its window) and render-filter (the shell's sharpening upscale of it), which apply at the app's next start\n"
           "  permissions <package> | grant|revoke <package> <permission>  what the app requests (permission, level, granted); a runtime one granted or revoked\n"
           "  logs [<package> [--previous]]  the app's log of its last launch (its output and android.util.Log; --previous: the launch before);\n"
           "                         without a package: the instance's log files\n"
@@ -131,10 +136,10 @@ int main(int argc, char** argv) {
     bool inDaemon = !args.empty() && args[0] == "--no-daemon";  // apklayerd's own child: runs here
     if (inDaemon) args.erase(args.begin());
     std::vector<std::string> full = args;
-    std::string id = getenvOr("APKLAYER_INSTANCE", defaultInstanceId());
+    std::string id = getenvOr("APKLAYER_INSTANCE", "default");
     if (args.size() >= 2 && args[0] == "--instance") { id = args[1]; args.erase(args.begin(), args.begin() + 2); }
     if (args.empty()) return usage();
-    if (args[0] == "--version") {  // defaultInstance: the instance commands without --instance use (a Halium device's is "ut", cli/halium.cpp)
+    if (args[0] == "--version") {  // defaultInstance: the instance commands without --instance use
         printf("version\t%s\nconverterAbi\t%d\ndataFormat\t%d\ndefaultInstance\t%s\n", kVersion, kConverterAbi, kDataFormat, id.c_str());
         return 0;
     }
@@ -156,17 +161,26 @@ int main(int argc, char** argv) {
         full.erase(std::find(full.begin(), full.end(), "--car"));
     }
     if (args[0] == "vulkan-probe") return vulkanProbe();  // internal: the host Vulkan level, no layout needed (cli/vkprobe.cpp)
+    // `sudo apklayer car usb ...`: the instance, its runtime and its hub are the invoking user's, not root's
+    if (const char* uid = getenv("SUDO_UID"); uid && geteuid() == 0 && args.size() > 1 && args[0] == "car" && args[1] == "usb")
+        if (const passwd* pw = getpwuid(atoi(uid))) {
+            setenv("HOME", pw->pw_dir, 1);
+            setenv("XDG_RUNTIME_DIR", ("/run/user/" + std::string(uid)).c_str(), 1);
+        }
     Layout layout = Layout::detect(args[0] != "setup" && args[0] != "config" && args[0] != "keymap");  // setup sets the runtime up itself, after replacing a broken one; config needs none
+    if (id == "ut" && hasUtData(layout.dataHome)) id = "default";  // old launchers, units and habits
     // a command runs in apklayerd when it runs (its processes are then the daemon's); the internal ones and the daemon itself stay here
-    bool autostart = (args.size() >= 3 && args[0] == "instance" && args[1] == "autostart")  // systemctl --user is the user's, not apklayerd's
+    bool autostart = (args.size() >= 3 && args[0] == "instance" && (args[1] == "autostart" || args[1] == "idle-stop"))  // systemctl --user is the user's, not apklayerd's
                      || (args[0] == "hub" && currentUnit().rfind("apklayer-instance@", 0) == 0);  // the always-on unit's hub is its main process, not apklayerd's child
     static const std::set<std::string> kLocal = {"daemon", "stack-daemon", "stack", "exec", "sandbox-exec", "app-spare", "env", "setup", "config", "keymap", "vpn-guard", "adb", "encrypt"};
     static const std::set<std::string> kStarts = {"run", "open", "component-host", "hub", "stack-daemon", "stack", "exec", "app-spare", "install", "clear-data"};
-    if (kStarts.count(args[0]) && encryptedLocked(join(layout.dataHome, "apklayer/" + (id == "default" ? std::string("0") : id))))
+    if (kStarts.count(args[0]) && encryptedLocked(instanceRoot(layout.dataHome, id)))
         die("instance " + id + " is locked (encrypted data): `apklayer --instance " + id + " encrypt unlock`");
     bool opens = args[0] == "open" && (args.size() == 2 || args.size() == 3);  // run with a host file as the intent's data (cli/open.cpp)
     if ((opens || (args[0] == "run" && args.size() == 2)) && !inDaemon) startLomiriAppShell(layout, id, args[0] == "run" ? args[1] : "");  // in the drawer launch's unit, before it is left
     bool local = kLocal.count(args[0]) && !(inFlatpak() && args[0] == "setup");  // the Flatpak's setup starts a stack: the daemon's, as every command's
+    // an install is apklayerd's work and needs the instance's hub: with the screen off both stay frozen unless someone outside them thaws them (cli/unit.h)
+    if (!inDaemon && (args[0] == "install" || args[0] == "reconvert")) { enterOwnUnit("apklayer-" + id + "-" + args[0]); keepThawed(id); }
     if (int status = 0; !inDaemon && !autostart && !local && forwardToDaemon(layout, full, &status)) return status;
     if (args[0] == "config") return configCommand(std::vector<std::string>(args.begin() + 1, args.end()));
     if (args[0] == "keymap") return keymapCommand(std::vector<std::string>(args.begin() + 1, args.end()));
@@ -176,8 +190,10 @@ int main(int argc, char** argv) {
     if (opens || ((what == "run" || what == "component-host") && args.size() == 2)) enterOwnUnit("apklayer-" + id + "-app-" + args[1]);
     else if (what == "app-spare" && args.size() == 3) enterOwnUnit("apklayer-" + id + "-spare");
     else if (what == "hub" || what == "stack-daemon") enterOwnUnit("apklayer-" + id + (what == "hub" ? "-hub" : "-stack"), true);
-    else if (what == "setup" && std::find(args.begin(), args.end(), "--check") == args.end()) enterOwnUnit("apklayer-setup");
+    else if (what == "setup" && std::find(args.begin(), args.end(), "--check") == args.end()) { enterOwnUnit("apklayer-setup"); keepThawed(id); }
+    keepLomiriAppShellRunning();  // the drawer launch's shell, if this is its parent
     migrateData(layout);
+    if (hasUtData(layout.dataHome)) retireUtInstance(layout);
     Instance inst = Instance::open(layout, id);
     const std::string& cmd = args[0];
     size_t n = args.size();
@@ -203,7 +219,11 @@ int main(int argc, char** argv) {
     if (cmd == "run" && n == 2) {
         std::string target = args[1];
         // only a regular file is an APK to install first: a package name can be a directory in the working directory ($HOME/io.github.quillpad, an app's data dir)
-        if (isFile(target)) target = installApp(layout, inst, {target});
+        if (isFile(target)) {
+            dieNotifies = !isatty(2);
+            target = installApp(layout, inst, {target});
+            dieNotifies = false;
+        }
         return runApp(layout, inst, target, RunMode::App);
     }
     if (opens) return openCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));
@@ -218,7 +238,13 @@ int main(int argc, char** argv) {
     if (cmd == "sandbox-exec") return sandboxExec(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));
     if (cmd == "home-access" && n == 3) return homeAccessCommand(layout, inst, args[1], args[2]);
     if (cmd == "portal") return portalCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));
-    if (cmd == "hub") return runHub(layout, inst);
+    if (cmd == "hub") {
+        // the always-on unit starts at login, before the compositor listens: wait for its socket instead of failing and being restarted
+        std::string name = getenvOr("WAYLAND_DISPLAY", "wayland-0"), socket = name[0] == '/' ? name : join(layout.runtimeHome, name);
+        if (currentUnit().rfind("apklayer-instance@", 0) == 0 && getenvOr("XDG_SESSION_TYPE", "") != "x11")
+            for (int i = 0; i < 150 && !exists(socket); i++) usleep(100000);
+        return runHub(layout, inst);
+    }
     if (cmd == "wait" && n == 2 && args[1] == "hub") return waitHub(layout, inst);
     if (cmd == "list") { writeMenu(layout); markSystemApps(layout); }  // installs staged before the menu or the system mark
     if (cmd == "list" && n == 2 && args[1] == "--tsv") { listAppsTsv(layout, inst); return 0; }
@@ -228,10 +254,13 @@ int main(int argc, char** argv) {
     if (cmd == "logs") return logsCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));
     if (cmd == "report") return reportCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));
     if (cmd == "clear-data" && n == 2) return clearData(layout, inst, args[1]);
+    if (cmd == "clear-cache" && n == 2) return clearCache(layout, inst, args[1]);
+    if (cmd == "data-size" && n >= 2) return dataSizes(inst, std::vector<std::string>(args.begin() + 1, args.end()));  // for the hub (StorageStats under the sandbox)
     if (cmd == "stop" && n == 2) return stopApp(layout, inst, args[1]);
     if (cmd == "remove-all") return removeAllCommand(layout, std::vector<std::string>(args.begin() + 1, args.end()));
     if (cmd == "instances") { listInstances(layout); return 0; }
     if (cmd == "instance" && n >= 3 && args[1] == "autostart") return autostartCommand(layout, std::vector<std::string>(args.begin() + 2, args.end()));
+    if (cmd == "instance" && n >= 3 && args[1] == "idle-stop") return idleStopCommand(layout, std::vector<std::string>(args.begin() + 2, args.end()));
     if (cmd == "instance" && n == 3) return instanceCommand(layout, args[1], args[2]);
     if (cmd == "providers") return providersCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));
     if (cmd == "car") return carCommand(layout, inst, std::vector<std::string>(args.begin() + 1, args.end()));

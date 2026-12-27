@@ -1,6 +1,7 @@
 package apklayer.host;
 
 import java.lang.management.ManagementFactory;
+import java.nio.charset.StandardCharsets;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.file.DirectoryStream;
@@ -43,8 +44,14 @@ final class CdsDump {
         if (file == null || !file.endsWith(".aot") || !ManagementFactory.getRuntimeMXBean().getInputArguments().contains("-XX:AOTMode=record")) return;
         // one attempt per cache (its key: the runtime build and the JVM options): the log of an earlier key's create said "tried" for every later key, so after
         // a runtime update the cache was never made again and every spare recorded for nothing (2026-11-25: spares took 9 s to prepare, a cold start 5.3 s)
-        if (Files.exists(Path.of(file + ".log"))) return;
+        if (tried(Path.of(file + ".log"))) return;
         dump(Path.of(file), true);
+    }
+
+    /** A create that failed is not tried again. One that succeeded is: its cache is gone (another key's create removed it, or someone did). */
+    private static boolean tried(Path log) {
+        try { return Files.exists(log) && !new String(Files.readAllBytes(log), StandardCharsets.UTF_8).contains("AOTCache creation is complete"); }
+        catch (java.io.IOException e) { return true; }
     }
 
     private static void dump(Path file, boolean spare) {
@@ -95,11 +102,16 @@ final class CdsDump {
         String conf = args.stream().filter(a -> a.startsWith("-XX:AOTConfiguration=")).findFirst().orElseThrow().substring(21);
         java.util.List<String> cmd = new java.util.ArrayList<>(java.util.List.of("setsid", "sh", "-c",
                 "p=$1 c=$2 o=$3; shift 3; while kill -0 $p 2>/dev/null; do sleep 0.3; done; [ -s \"$c\" ] && \"$@\" -XX:AOTMode=create -XX:AOTConfiguration=\"$c\" "
-                + "-XX:AOTCache=\"$o.tmp\" >\"$o.log\" 2>&1 && mv \"$o.tmp\" \"$o\"; rm -f \"$o\"conf.* \"$o.tmp\"; for f in \"${o%/*}\"/*.aot; do [ \"$f\" = \"$o\" ] || rm -f \"$f\"; done",
+                + "-XX:AOTCache=\"$o.tmp\" >\"$o.log\" 2>&1 && mv \"$o.tmp\" \"$o\"; rm -f \"$o\"conf.* \"$o.tmp\"",  // other builds' caches stay while used (cli/cds.cpp)
                 "sh", String.valueOf(ProcessHandle.current().pid()), conf, aot.toString(), System.getProperty("java.home") + "/bin/java"));
         for (String arg : args)
             if (!arg.startsWith("-XX:AOTMode=") && !arg.startsWith("-XX:AOTConfiguration=") && !arg.startsWith("-Dapklayer.cdsdump=")) cmd.add(arg);
         cmd.addAll(java.util.List.of("-cp", System.getProperty("java.class.path")));
+        // from here this JVM is ending: the marker stops the holder (cli/spare.cpp) handing it to a launch, which would die with it. A launch handed over just
+        // before the marker has been received within the pause: the spare is that launch's then
+        Path ending = Files.writeString(Path.of(conf + ".end"), "");
+        Thread.sleep(200);
+        if (AppSpare.taken()) { Files.deleteIfExists(ending); return; }
         ProcessBuilder create = new ProcessBuilder(cmd).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.DISCARD);
         // not one of the instance's processes for `apklayer stop` (cli/stop.cpp finds them by these): a stop during the create (a test run's end) killed it, its
         // log stayed, and the cache was never made again for this runtime (trainSpare's one attempt); it runs no app code, the instance's next start finds the cache

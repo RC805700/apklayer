@@ -86,14 +86,39 @@ public class ShadowHostStorageStatsManager {
     /** installd's split: code = the APKs, data = the data directory (cache included), cache = its cache and code_cache. */
     private static StorageStats stats(List<ApplicationInfo> apps) {
         StorageStats stats = new StorageStats();
+        List<String> hidden = new java.util.ArrayList<>();
         for (ApplicationInfo app : apps) {
             stats.codeBytes += size(app.sourceDir);
             if (app.splitSourceDirs != null) for (String split : app.splitSourceDirs) stats.codeBytes += size(split);
-            if (app.dataDir == null) continue;
-            stats.dataBytes += size(app.dataDir);
-            stats.cacheBytes += size(app.dataDir + "/cache") + size(app.dataDir + "/code_cache");
+            String data = dataDir(app);
+            if (data == null) continue;
+            if (!app.packageName.equals(RuntimeEnvironment.getApplication().getPackageName()) && data.equals(app.dataDir) && HubClient.connected()) {
+                hidden.add(app.packageName);  // the sandbox mounts no other app's data here: the hub measures them, all in one go
+                continue;
+            }
+            stats.dataBytes += size(data);
+            for (String cache : cacheDirs(data)) stats.cacheBytes += size(cache);
+        }
+        if (!hidden.isEmpty()) {
+            long[] sizes = HubClient.current().dataSizes(hidden.toArray(String[]::new));
+            for (int i = 0; i < hidden.size(); i++) { stats.dataBytes += sizes[2 * i]; stats.cacheBytes += sizes[2 * i + 1]; }
         }
         return stats;
+    }
+
+    /** Where the instance keeps the app's data (cli/layout): another package's ApplicationInfo here names a directory of this process's own, empty. */
+    private static String dataDir(ApplicationInfo app) {
+        if (app.packageName.equals(RuntimeEnvironment.getApplication().getPackageName())) return app.dataDir;  // this process's own names what it writes to
+        String storage = System.getProperty("apklayer.storage");
+        File kept = storage == null ? null : new File(new File(storage).getParentFile(), "app-data/" + app.packageName);
+        return kept != null && kept.isDirectory() ? kept.getPath() : app.dataDir;
+    }
+
+    /** The cache directories below a data directory: an app's own, or those of both storages under the instance's directory of the app. */
+    static List<String> cacheDirs(String data) {
+        List<String> dirs = new java.util.ArrayList<>();
+        for (String storage : new String[] {"", "/app", "/device"}) for (String cache : new String[] {"/cache", "/code_cache"}) dirs.add(data + storage + cache);
+        return dirs;
     }
 
     private static long size(String path) {

@@ -13,11 +13,95 @@
 #include "df_common.glsl"
 layout(local_size_x = 8, local_size_y = 8) in;
 
+#define DF_HUD_LAND 0.16  // apklayer patch: how far the two samples differ (hud_l1: a green line on brown grass has its luma) before their places are looked up in the HUD hold
+#define DF_HUD_SOFT 0.15  // and how far the two Reals may be apart there (more than at rest: a soft edge)
+// apklayer patch, a see-through HUD (hud_share). Tuned on six games' footage without a HUD against see-through marks and text laid over it.
+#define DF_HUD_VEIL 0.07     // a pixel this near to what the motion brings is the world's
+#define DF_HUD_REST 0.06     // how much of the change in place a see-through HUD may leave unexplained
+#define DF_HUD_TINT 0.08     // how far its own colour may be off from the pairs before
+#define DF_HUD_BODY 0.05     // and how far outside of what its share of the pixel can hold
+#define DF_HUD_THROUGH 16u   // the pairs it takes: more than an opaque one's, a wrong motion in a moving world looks like it now and then
+#define DF_HUD_GAP 3u        // the pairs it may be missed for in between
+#define DF_HUD_MOST 20u      // a pair whose colour is off takes one from the run, from here at most
+#define DF_SHARP_SIDE 1.0  // apklayer patch (the light form): px of motion error the other Real's sample must be better by to be the sharpened one
 const vec2 CAND[9] = vec2[9](vec2(8, 0), vec2(-8, 0), vec2(0, 8), vec2(0, -8), vec2(16, 0), vec2(-16, 0), vec2(0, 16), vec2(0, -16), vec2(0, 0));
 
 // The A/B luma disagreement of the midpoint motion t at (x, y) over a plus of five taps two pixels apart (0..255 per tap).
 // The mean absolute difference of two colours (Zero's l1, rc7_common.glsl), for the HUD hold's texture test.
 float hud_l1(vec3 a, vec3 b) { vec3 d = abs(a - b); return (d.x + d.y + d.z) / 3.0; }
+
+// apklayer patch (DF_PRODUCT_OPTS 1024, the light form): real_sharp5 without its range clamp (four fetches) and with the bilinear colour cbil, read
+// before at the same place, for its centre tap: 4 fetches instead of 9.
+vec3 real_sharp4(int frame, vec2 at, vec3 cbil) {
+  vec2 inv = 1.0 / vec2(pc.a.xy);
+  vec2 t1 = floor(at) + 0.5, f = fract(at);
+  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+  vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+  vec2 w3 = f * f * (-0.5 + 0.5 * f);
+  vec2 w12 = w1 + w2;
+  vec2 c0 = (t1 - 1.0) * inv, c3 = (t1 + 2.0) * inv, c12 = (t1 + w2 / w12) * inv;
+  float wc = w12.x * w12.y, wl = w0.x * w12.y, wr = w3.x * w12.y, wt = w12.x * w0.y, wb = w12.x * w3.y;
+  vec3 s = wc * cbil;
+  if (frame != 0)
+    s += wl * textureLod(realB, vec2(c0.x, c12.y), 0.0).rgb + wr * textureLod(realB, vec2(c3.x, c12.y), 0.0).rgb +
+         wt * textureLod(realB, vec2(c12.x, c0.y), 0.0).rgb + wb * textureLod(realB, vec2(c12.x, c3.y), 0.0).rgb;
+  else
+    s += wl * textureLod(realA, vec2(c0.x, c12.y), 0.0).rgb + wr * textureLod(realA, vec2(c3.x, c12.y), 0.0).rgb +
+         wt * textureLod(realA, vec2(c12.x, c0.y), 0.0).rgb + wb * textureLod(realA, vec2(c12.x, c3.y), 0.0).rgb;
+  return s / (wc + wl + wr + wt + wb);
+}
+
+// apklayer patch (DF_PRODUCT_OPTS 2048): the hold begins after 3 pairs, not 6 (0.1 s at 30 fps, a digit that changed).
+const uint HUD_PAIRS = (DF_PRODUCT_OPTS & 2048) != 0 ? 3u : DF_HUD_PAIRS;
+
+// apklayer patch (DF_PRODUCT_OPTS 2048): the run's word also keeps the colour a see-through HUD adds there (5 bits a channel, the top 15), which must stay the same from
+// pair to pair: a motion that is wrong in a moving world gives another every time. The pair's stamp has the 11 bits left (counted round).
+uint hud_age(uint word) {
+  return (DF_PRODUCT_OPTS & 2048) != 0 ? ((uint(pc.c.z) >> 1) - (word >> 6)) & 2047u : (uint(pc.c.z) >> 1) - (word >> 6);
+}
+uint hud_word(uint run, vec3 c) {
+  if ((DF_PRODUCT_OPTS & 2048) == 0) return (uint(pc.c.z) >> 1 << 6) | run;
+  const uvec3 q = uvec3(clamp(c, 0.0, 1.0) * 31.0 + 0.5);
+  return (q.r << 27) | (q.g << 22) | (q.b << 17) | (((uint(pc.c.z) >> 1) & 2047u) << 6) | run;
+}
+vec3 hud_own(uint word) { return vec3(uvec3(word >> 27, word >> 22, word >> 17) & 31u) / 31.0; }
+// The world's share of A and B in place once the HUD's own colour is known: what is left of them over it, which needs no exact motion.
+float hud_rest(vec3 own, vec3 a, vec3 b, vec3 wa, vec3 wb) {
+  return clamp((dot(a - own, wa) + dot(b - own, wb)) / max(dot(wa, wa) + dot(wb, wb), 1e-3), 0.0, 1.0);
+}
+
+// apklayer patch (DF_PRODUCT_OPTS 2048): whether the HUD hold knows the pixel at p as the screen's. c is the sample there, still the other Real's: about the
+// same on a HUD and seldom in a moving world, so most pixels never read their run (a storage read costs more than a fetch). The runs are being advanced by
+// this very pass: one seen up to the pair before counts one less, so a word reads the same before and after its own pixel's turn.
+bool on_hud(vec2 p, vec3 c, vec3 still, int W, int H) {
+  const vec3 d = abs(c - still);
+  if (max(d.x, max(d.y, d.z)) > DF_HUD_SOFT) return false;
+  const ivec2 q = clamp(ivec2(floor(p + 0.5)), ivec2(0), ivec2(W - 1, H - 1));
+  const uint word = acc[q.y * W + q.x], age = hud_age(word);
+  return age < 2u && (word & 63u) + age >= HUD_PAIRS;
+}
+
+// apklayer patch (DF_PRODUCT_OPTS 2048): a see-through HUD over a moving world. A pixel is share * world + (1 - share) * HUD, the HUD's part the same in A and B: so A and B
+// differ in place by share times what the world itself changes there, which the motion d (A to B) shows: B at p + d is A's world here, A at p - d is B's.
+// Returns 0: the pixel is the world's (the motion explains it), 1: explained from one side only, 2: not told apart, 3: a share explains the change, and what is
+// left (the HUD's colour times its own share) is one that share can hold.
+int hud_share(vec2 p, vec2 d, vec3 a, vec3 b, out vec3 wa, out vec3 wb, out float share, out float off) {
+  wa = real_bil(1, p.x + d.x, p.y + d.y);
+  wb = real_bil(0, p.x - d.x, p.y - d.y);
+  const vec3 dn = wa - wb;
+  share = clamp(dot(a - b, dn) / max(dot(dn, dn), 1e-5), 0.0, 1.0);
+  off = hud_l1(a - b, share * dn);
+  const float va = hud_l1(a, wa), vb = hud_l1(b, wb);
+  if (max(va, vb) < DF_HUD_VEIL) return 0;
+  if (min(va, vb) < DF_HUD_VEIL) return 1;
+  const vec3 own = a - share * wa;
+  return off < DF_HUD_REST && min(own.x, min(own.y, own.z)) > -DF_HUD_BODY && max(own.x, max(own.y, own.z)) < 1.0 - share + DF_HUD_BODY ? 3 : 2;
+}
+// Whether A and B are the HUD's known colour over the world's share of them.
+bool hud_same(vec3 own, float rest, vec3 a, vec3 b, vec3 wa, vec3 wb) {
+  return max(hud_l1(a - rest * wa, own), hud_l1(b - rest * wb, own)) < DF_HUD_TINT;
+}
 
 float sym_sad5(vec2 t, float x, float y) {
   const vec3 L = vec3(0.299, 0.587, 0.114);
@@ -49,8 +133,15 @@ void main() {
   vec2 pa, pb;
   float ea, eb, dis;
   vec3 ca, cb;
+  bool hud_held = false;  // apklayer patch: the screen's own pixel, left alone by the cleanup (df_clean_t.comp)
   if (tx) {
-    vec2 t0 = 0.25 * (full_flow_m(1, sc, px, py) - full_flow_m(0, sc, px, py));
+    // apklayer patch: the two Reals at this very pixel, read once (the guides of the flows here, the HUD hold and the place rule)
+    const vec3 at_a = texelFetch(realA, ivec2(x, y), 0).rgb, at_b = texelFetch(realB, ivec2(x, y), 0).rgb;
+    const bool guided = (DF_PRODUCT_OPTS & 256) != 0;
+    const vec3 kLuma = 255.0 * vec3(0.299, 0.587, 0.114);
+    const vec2 f0 = guided ? full_flow_g(0, sc, px, py, dot(at_a, kLuma)) : full_flow_t(0, sc, px, py);
+    const vec2 f1 = guided ? full_flow_g(1, sc, px, py, dot(at_b, kLuma)) : full_flow_t(1, sc, px, py);
+    vec2 t0 = 0.25 * (f1 - f0);
     pa = vec2(px, py) + t0;
     pb = vec2(px, py) - t0;
 #ifdef ZFG_PHASE
@@ -58,7 +149,7 @@ void main() {
     // flows live on A and on B, so nothing is rescaled from a middle field: the motion of what is at this pixel at that time is the two flows
     // read here, the nearer Real's weighing more (at 0.5 it is the middle's own (F01 - F10) / 2); A's sample lies t of it back, B's 1 - t on.
     const float tph = pc.p.w;
-    const vec2 mo = (1.0 - tph) * full_flow_m(0, sc, px, py) - tph * full_flow_m(1, sc, px, py);
+    const vec2 mo = (1.0 - tph) * f0 - tph * f1;
     pa = vec2(px, py) - tph * mo;
     pb = vec2(px, py) + (1.0 - tph) * mo;
 #endif
@@ -66,9 +157,8 @@ void main() {
     // landed, so those reads cost the gathers alone.
     ca = real_bil(0, pa.x, pa.y);
     cb = real_bil(1, pb.x, pb.y);
-    const vec3 kLuma = 255.0 * vec3(0.299, 0.587, 0.114);
-    vec2 fa = (DF_PRODUCT_OPTS & 256) != 0 ? full_flow_g(0, sc, pa.x, pa.y, dot(ca, kLuma)) : full_flow_t(0, sc, pa.x, pa.y);
-    vec2 fb = (DF_PRODUCT_OPTS & 256) != 0 ? full_flow_g(1, sc, pb.x, pb.y, dot(cb, kLuma)) : full_flow_t(1, sc, pb.x, pb.y);
+    vec2 fa = guided ? full_flow_g(0, sc, pa.x, pa.y, dot(ca, kLuma)) : full_flow_t(0, sc, pa.x, pa.y);
+    vec2 fb = guided ? full_flow_g(1, sc, pb.x, pb.y, dot(cb, kLuma)) : full_flow_t(1, sc, pb.x, pb.y);
     if ((DF_OPTS & 64) != 0) {
       // bit 6, the agreement form: each side's sample must MOVE as the middle pixel claims (A to B by -2 t0). Where the claimed point is hidden
       // in A behind something that moves otherwise (a static head over a panning world), A's sample lands on the occluder, whose own loop
@@ -116,6 +206,9 @@ void main() {
       // The place rule discards the warped sharp colours. Decide that same
       // rule first; retain all error, weight and blend arithmetic below.
       bool place = false;
+      bool veiled = false;  // apklayer patch: a see-through HUD's pixel: veil (its own part) + veil_share * the moved world
+      vec3 veil = vec3(0.0);
+      float veil_share = 0.0;
       // RZ+ HUD hold (DF_PRODUCT_OPTS bit 6, lab hudmem=3, 2026-11-20, after Zero's screen memory): a pixel that stayed within DF_HUD_BAR
       // in place, with texture (it stands out from 3 px away), for DF_HUD_PAIRS pairs in a row is the screen and stays in place even where
       // the moving samples agree. A fast pan dragged Arkham's prompts across the middle picture; the HUD boxes gain 0.26 - 0.37 dB with no
@@ -124,9 +217,12 @@ void main() {
       // pc.c.z = 1 on the pair's first picture advances it, the other phases of the pair (MFG) only read it.
       const bool hud = (DF_PRODUCT_OPTS & 64) != 0;
       if ((DF_OPTS & 4096) != 0 && (dis > pc.p.y || hud)) {
-        vec3 here_a = texelFetch(realA, ivec2(x, y), 0).rgb, here_b = texelFetch(realB, ivec2(x, y), 0).rgb, differ = abs(here_a - here_b);
+        vec3 here_a = at_a, here_b = at_b, differ = abs(here_a - here_b);
         float most = max(differ.x, max(differ.y, differ.z));
         bool held = false;
+        float share = -1.0;  // apklayer patch: the world's part of a see-through HUD's pixel (hud_share)
+        vec3 wa, wb;
+        vec2 around_d = vec2(0.0);  // the motion that brings the world there
         if (hud) {
           // The cheap test first: most moving pixels differ in place and never fetch the four texture taps. The run is written only when
           // it changes (the lab's form, every pixel reading four taps and writing a 16-byte-strided word, cost 2.8 ms on the S20).
@@ -137,21 +233,84 @@ void main() {
                                max(hud_l1(here_a, texelFetch(realA, clamp(xy + ivec2(0, 3), ivec2(0), top), 0).rgb), hud_l1(here_a, texelFetch(realA, clamp(xy - ivec2(0, 3), ivec2(0), top), 0).rgb)));
             loose = stands >= 0.05;
           }
+          const vec2 dab = pb - pa;
+          around_d = dab;
+          if ((DF_PRODUCT_OPTS & 2048) != 0 && !loose && most >= DF_HUD_BAR) {
+            const bool moves = dot(dab, dab) > 2.25;
+            float s, off = DF_HUD_REST;
+            int seen = moves ? hud_share(vec2(px, py), dab, here_a, here_b, wa, wb, s, off) : 2;
+            if (seen == 2 && off >= DF_HUD_REST) {
+              // The motion found here is the HUD's own (none) or explains nothing: the better of two motions beside it (up right, down left), a 13th of the height away.
+              if (!moves) seen = 0;
+              vec2 around = dab;
+              const float reach = float(H) / 13.0;
+              for (int k = 0; k < 2; ++k) {
+                const vec2 q = vec2(px, py) + (k == 0 ? reach : -reach) * vec2(1.0, -1.0);
+                const vec2 d = full_flow_t(0, sc, q.x, q.y);
+                if (dot(d, d) <= 2.25) continue;
+                vec3 na, nb;
+                float ns, noff;
+                const int n = hud_share(vec2(px, py), d, here_a, here_b, na, nb, ns, noff);
+                if (noff < off) { seen = n; around = d; wa = na; wb = nb; s = ns; off = noff; }
+              }
+              around_d = around;
+            }
+            loose = seen == 3;
+            if (seen != 0) share = s;
+            if (seen == 1 || seen == 2) {  // not told apart this time: a pixel known for long enough a moment ago still is the HUD's
+              const uint word = acc[y * W + x];
+              held = hud_age(word) <= DF_HUD_GAP && (word & 63u) >= DF_HUD_THROUGH;
+              if (held && seen == 1) {
+                const vec3 own = hud_own(word);
+                held = hud_same(own, hud_rest(own, here_a, here_b, wa, wb), here_a, here_b, wa, wb);
+              }
+            }
+          }
           // The run carries the pair it was last seen in (word = pair << 6 | run; pc.c.z = pair << 1, | 1 on the pair's first picture): a
           // pixel that fails the cheap test neither reads nor writes, its run is over because its stamp is stale (lab: the S20's final pass
           // paid 1.6 ms for one read per pixel, 0.7 with the stamp; a storage read costs two fetches on its Turnip).
           if (loose) {
-            uint cur = uint(pc.c.z) >> 1, word = acc[y * W + x], stamp = word >> 6, run = word & 63u, next;
+            uint word = acc[y * W + x], age = hud_age(word), run = word & 63u, next;
+            const bool through = (DF_PRODUCT_OPTS & 2048) != 0 && share >= 0.0;  // apklayer patch: a see-through HUD's
+            vec3 own = through ? here_a - share * wa : here_a;
             if ((pc.c.z & 1) != 0) {
-              next = stamp + 1u == cur ? min(run + 1u, 63u) : stamp == cur ? run : 1u;
-              if (stamp != cur) acc[y * W + x] = (cur << 6) | next;
+              next = age == 0u ? run : age == 1u && !through ? min(run + 1u, 63u) : 1u;
+              if (through && age != 0u && age <= DF_HUD_GAP && run > 0u) {
+                // Its colour as before: one pair more. Another: one less, not a new start (the share is a guess, off where the motion is).
+                const vec3 was = hud_own(word);
+                const float rest = hud_rest(was, here_a, here_b, wa, wb);
+                const bool same = hud_same(was, rest, here_a, here_b, wa, wb);
+                own = same ? mix(was, 0.5 * (here_a + here_b - rest * (wa + wb)), 0.5) : run > 1u ? was : own;
+                next = same ? min(run + 1u, 63u) : min(run, DF_HUD_MOST) - 1u;
+              }
+              if (age != 0u) acc[y * W + x] = hud_word(next, own);
             } else {
-              next = stamp == cur ? run : 0u;
+              next = age == 0u ? run : 0u;
             }
-            held = next >= DF_HUD_PAIRS;
+            held = next >= (through ? DF_HUD_THROUGH : HUD_PAIRS);
           }
         }
-        if (held || (dis > pc.p.y && most * 1000.0 < float(pc.c.y))) {
+        veiled = held && share >= 0.0;
+        if (veiled) {
+          // The HUD's own colour is known by now: the world's share is what is left of A and B over it, which needs no exact motion.
+          share = hud_rest(hud_own(acc[y * W + x]), here_a, here_b, wa, wb);
+#ifdef ZFG_PHASE
+          veil = mix(here_a, here_b, pc.p.w) - share * mix(wa, wb, pc.p.w);
+#else
+          veil = 0.5 * (here_a + here_b - share * (wa + wb));
+#endif
+          veil_share = share;
+          if (around_d != pb - pa) {
+#ifdef ZFG_PHASE
+            pa = vec2(px, py) - pc.p.w * around_d;
+#else
+            pa = vec2(px, py) - 0.5 * around_d;
+#endif
+            pb = pa + around_d;
+            ca = real_bil(0, pa.x, pa.y);
+            cb = real_bil(1, pb.x, pb.y);
+          }
+        } else if (held || (dis > pc.p.y && most * 1000.0 < float(pc.c.y))) {
           ca = here_a;
           cb = here_b;
           ea = 0.0;
@@ -159,10 +318,41 @@ void main() {
           dis = 0.0;
           place = true;
         }
+        hud_held = held && (DF_PRODUCT_OPTS & 2048) != 0;
       }
-      if (sharp && !place) {
+      // apklayer patch (DF_PRODUCT_OPTS 2048): a moving sample that lands on the screen's HUD would leave a copy of it beside it: the other Real's
+      // sample alone, or where both land on it, the pixel as it stands.
+      if ((DF_PRODUCT_OPTS & 2048) != 0 && !place && hud_l1(ca, cb) > DF_HUD_LAND) {
+        const bool ha = on_hud(pa, ca, real_bil(1, pa.x, pa.y), W, H), hb = on_hud(pb, cb, real_bil(0, pb.x, pb.y), W, H);
+        if (ha || hb) {
+          if (ha && hb) { ca = at_a; cb = at_b; }
+          else if (ha) { ca = cb; ea = eb; }
+          else { cb = ca; eb = ea; }
+          dis = 0.0;
+          place = true;  // the bilinear sample as it is
+        }
+      }
+      if (sharp && !place && (DF_PRODUCT_OPTS & 1024) != 0) {  // apklayer patch: the light form
+        // Four fetches for the two samples: what sharpens one sharpens the other, the same content. From A (or the nearer Real) unless the other's motion fits better.
+#ifdef ZFG_PHASE
+        const bool of_b = pc.p.w > 0.5 ? eb < ea + DF_SHARP_SIDE : eb < ea - DF_SHARP_SIDE;
+#else
+        const bool of_b = eb < ea - DF_SHARP_SIDE;
+#endif
+        const vec3 more = of_b ? real_sharp4(1, pb, cb) - cb : real_sharp4(0, pa, ca) - ca;
+        ca += more;
+        cb += more;
+      } else if (sharp && !place) {
         ca = real_sharp5(0, pa.x, pa.y);
         cb = real_sharp5(1, pb.x, pb.y);
+      }
+      if (veiled) {
+#ifdef ZFG_PHASE
+        ca = cb = clamp(veil + veil_share * mix(ca, cb, pc.p.w), 0.0, 1.0);
+#else
+        ca = cb = clamp(veil + 0.5 * veil_share * (ca + cb), 0.0, 1.0);
+#endif
+        ea = eb = dis = 0.0;
       }
     } else {
     if (sharp) {  // the five-tap form: as sharp as the nine-tap one on the clips (gow_1x HF/GT 0.505 against 0.504), 9 fetches instead of 13
@@ -171,7 +361,7 @@ void main() {
     }
     // Bit 12: the two moving samples disagree but A and B agree in place: the place is right, whatever moved over it. A HUD leaves no ghost, and no doubt is left for the cleanup. pc.c.y: the bar in thousandths.
     if ((DF_OPTS & 4096) != 0 && dis > pc.p.y) {
-      vec3 here_a = texelFetch(realA, ivec2(x, y), 0).rgb, here_b = texelFetch(realB, ivec2(x, y), 0).rgb, differ = abs(here_a - here_b);
+      vec3 here_a = at_a, here_b = at_b, differ = abs(here_a - here_b);
       if (max(differ.x, max(differ.y, differ.z)) * 1000.0 < float(pc.c.y)) {
         ca = here_a;
         cb = here_b;
@@ -220,7 +410,7 @@ void main() {
   bool doubt = dis > pc.p.y || min(ea, eb) > pc.p.z;
   if ((DF_OPTS & 1024) != 0) {   // bit 10: the compact form for df_clean_t: one word per pixel
     uvec3 q = uvec3(clamp(sp, 0.0, 1.0) * 1023.0 + 0.5);
-    midw[i] = q.r | (q.g << 10) | (q.b << 20) | (doubt ? 1u << 30 : 0u);
+    midw[i] = q.r | (q.g << 10) | (q.b << 20) | (doubt ? 1u << 30 : 0u) | (hud_held ? 1u << 31 : 0u);
     // Bit 11: without a doubt within reach this is already the output; the cleanup runs only on the tiles with one.
     if ((DF_OPTS & 2048) != 0) {
 #ifdef ZFG_DF_IMAGE_OUT
@@ -228,7 +418,7 @@ void main() {
 #else
       out_words[i] = q.r | (q.g << 10) | (q.b << 20) | (3u << 30);
 #endif
-      if (doubt) atomicOr(c_words[(y / 16) * ((W + 15) / 16) + x / 16], 1u);
+      if (doubt) atomicAdd(c_words[(y / 8) * ((W + 7) / 8) + x / 8], 1u);  // apklayer patch: the doubts of each 8 x 8 cell counted (was: a flag per 16 x 16 tile)
     }
     return;
   }

@@ -18,6 +18,8 @@ public final class HostShadowProvider implements ShadowProvider {
     @Override public String[] getProvidedPackageNames() { return new String[0]; }
     @Override public Collection<Map.Entry<String, String>> getShadows() {
         var entries = new ArrayList<>(List.of(
+                Map.entry("android.view.View.DragShadowBuilder", ShadowHostDragShadowBuilder.class.getName()),
+                Map.entry("android.inputmethodservice.InputMethodService", ShadowHostInputMethodService.class.getName()),  // the keyboard's window (HostImeWindow)
                 Map.entry("android.view.autofill.AutofillManager", ShadowHostAutofillManager.class.getName()),  // the session calls reach the hub (HostAutofill)
                 Map.entry("android.app.ApplicationPackageManager", ShadowHostPackageManager.class.getName()),
                 Map.entry("android.content.pm.PackageInstaller", ShadowHostPackageInstaller.class.getName()),  // sessions go to the hub's installer
@@ -41,6 +43,7 @@ public final class HostShadowProvider implements ShadowProvider {
                 Map.entry("libcore.io.BlockGuardOs", ShadowHostRealBlockGuardOs.class.getName()),
                 Map.entry("android.os.BinderProxy", ShadowHostRealBinderProxy.class.getName()),
                 Map.entry("com.android.internal.os.BinderInternal", ShadowHostRealBinderInternal.class.getName()),
+                Map.entry("android.os.Environment", ShadowHostEnvironment.class.getName()),
                 Map.entry("android.os.Process", ShadowHostProcess.class.getName()),
                 Map.entry("android.os.ServiceManager", ShadowHostServiceManager.class.getName()),  // reports calls that land on Robolectric's null/deep proxies
                 Map.entry("android.app.NotificationManager", ShadowHostNotificationManager.class.getName()),
@@ -56,6 +59,7 @@ public final class HostShadowProvider implements ShadowProvider {
                 Map.entry("android.drm.DrmManagerClient", ShadowHostDrmManagerClient.class.getName()),
                 Map.entry("android.app.StatsManager", ShadowHostStatsManager.class.getName()),
                 Map.entry("android.net.Network", ShadowHostNetwork.class.getName()),
+                Map.entry("android.net.wifi.WifiManager", ShadowHostWifiManager.class.getName()),
                 Map.entry("android.view.KeyEvent", ShadowHostKeyEvent.class.getName()),  // getDevice(): the device of the event's id (gamepads, docs/GAMEPAD.md)
                 Map.entry("android.view.MotionEvent", ShadowHostMotionEvent.class.getName()),
                 Map.entry("android.view.ViewRootImpl", ShadowHostViewRootImpl.class.getName()),  // pointer capture (HostMouse)
@@ -102,6 +106,7 @@ public final class HostShadowProvider implements ShadowProvider {
                 Map.entry("android.view.SurfaceSession", HostPlainShadows.SurfaceSession.class.getName()),
                 Map.entry("android.net.LocalSocketImpl", HostPlainShadows.LocalSocketImpl.class.getName()),
                 Map.entry("com.android.internal.net.NetworkUtilsInternal", ShadowHostNetworkUtilsInternal.class.getName()),
+                Map.entry("android.graphics.drawable.DrawableInflater", ShadowHostDrawableInflater.class.getName()),
                 Map.entry("android.view.PixelCopy", HostPlainShadows.PixelCopy.class.getName()),
                 Map.entry("android.graphics.SurfaceTexture", HostGLShadows.SurfaceTexture.class.getName()),
                 Map.entry("android.graphics.TextureLayer", HostGLShadows.TextureLayer.class.getName()),
@@ -122,6 +127,8 @@ public final class HostShadowProvider implements ShadowProvider {
                 Map.entry("android.media.MediaMuxer", HostMediaShadows.MediaMuxer.class.getName()),
                 Map.entry("android.app.AppOpsManager", ShadowHostAppOpsManager.class.getName()),  // checkPackage of an isolated process names its owner's package
                 Map.entry("android.app.usage.StorageStatsManager", ShadowHostStorageStatsManager.class.getName()),
+                Map.entry("android.os.flagging.AconfigPackage", ShadowHostAconfig.Reader.class.getName()),
+                Map.entry("android.os.flagging.PlatformAconfigPackage", ShadowHostAconfig.class.getName()),  // flag storage under android-root
                 Map.entry("android.content.om.OverlayManager", ShadowHostOverlayManager.class.getName()),  // no overlays: empty lists, not null
                 Map.entry("android.os.Vibrator", HostPlainShadows.Vibrator.class.getName()),
                 Map.entry("android.os.SystemVibrator", HostPlainShadows.SystemVibrator.class.getName()),

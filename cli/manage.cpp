@@ -3,8 +3,10 @@
 #include "sandbox.h"
 
 #include "binder.h"
+#include "halium.h"
 #include "cds.h"
 #include "desktop.h"
+#include "encrypt.h"
 #include "fetch.h"
 #include "gapps.h"
 
@@ -91,6 +93,34 @@ std::string clean(std::string s) {  // a field of a row
     for (char& c : s) if (c == '\t' || c == '\n' || c == '\r') c = ' ';
     return s;
 }
+
+// `instance wipe <id>`: everything the instance saved is deleted, the instance stays (empty; "default" too). Installed apps are shared by all
+// instances and stay; the logs and the always-on mark (state directory) stay.
+int wipeInstance(const Layout& l, const std::string& id) {
+    const std::string root = instanceRoot(l.dataHome, id);
+    if (!isDir(root)) die("no such instance: " + id);
+    // encrypted and unlocked: unmounted first (dies if it cannot, nothing deleted); locked: the ciphertext goes, no passphrase needed
+    if (exists(join(root, ".enc/cipher/gocryptfs.conf")) && !encryptedLocked(root)) encryptCommand(l, Instance::open(l, id), {"lock"});
+    Instance inst = Instance::open(l, id);
+    stopStack(l, inst);
+    for (const std::string& app : listDir(join(root, "app-data"))) reclaim(join(root, "app-data/" + app));  // the sandbox's app uids own these
+    for (const std::string& tmp : listDir(inst.tmpDir())) reclaim(join(inst.tmpDir(), tmp));
+    reclaim(join(inst.root, "data/system/users"));  // and SettingsProvider's directory there
+    Spawn writable;  // apps leave read-only folders behind
+    writable.argv = {"chmod", "-R", "u+w", root};
+    writable.env = currentEnv();
+    runAndWait(writable);
+    for (const std::string& name : listDir(root)) removeTree(join(root, name));
+    removeTree(inst.tmpDir());
+    if (id == "default")  // the shared place before data was per instance (appDataDir would move it back in)
+        for (const std::string& app : listDir(l.appsDir)) removeTree(join(appDir(l, app), "data"));
+    if (!listDir(root).empty()) die("could not delete everything in " + root);
+    // not Instance::open: a phone's "default" with apklayer/ut just emptied would resolve to an older apklayer/0 (hasUtData)
+    makeDirs(join(root, "storage/emulated/0"));
+    makeDirs(join(root, "data/system/users/0"));
+    printf("apklayer: wiped the data of instance %s (installed apps stay)\n", id.c_str());
+    return 0;
+}
 }  // namespace
 
 void listAppsTsv(const Layout& l, const Instance& inst) {
@@ -135,18 +165,49 @@ int clearData(const Layout& l, const Instance& inst, const std::string& package)
     return 0;
 }
 
+int clearCache(const Layout& l, const Instance& inst, const std::string& package) {
+    if (!isDir(appDir(l, package))) die("not installed: " + package);
+    // the sandbox's app uid owns the data and nobody else may look into it: taken back as for clear-data (the next start gives it again),
+    // which the running app would lose access by
+    struct stat st{};
+    if (lstat(inst.appData(package).c_str(), &st) == 0 && st.st_uid != getuid()) {
+        stopApp(l, inst, package);
+        reclaim(inst.appData(package));
+    }
+    int left = 0;
+    for (const char* dir : {"/app/cache", "/app/code_cache", "/device/cache", "/device/code_cache"}) {
+        const std::string cache = inst.appData(package) + dir;
+        removeTree(cache);
+        if (isDir(cache) && !listDir(cache).empty()) left++;
+    }
+    if (left) die("could not clear the cache of " + package);
+    printf("apklayer: cleared the cache of %s in instance %s\n", package.c_str(), inst.id.c_str());
+    return 0;
+}
+
+int dataSizes(const Instance& inst, const std::vector<std::string>& packages) {
+    std::vector<std::pair<std::string, std::string>> apps;
+    for (const std::string& package : packages) {
+        if (package.empty() || package[0] == '.' || package.find('/') != std::string::npos) die("not a package: " + package);
+        apps.emplace_back(package, inst.appData(package));
+    }
+    return printDataSizes(apps) ? 0 : 1;
+}
+
 void listInstances(const Layout& l) {
     for (const std::string& name : listDir(join(l.dataHome, "apklayer"))) {
         std::string root = join(l.dataHome, "apklayer/" + name);
         if (!isDir(join(root, "storage")) && !isDir(join(root, "data"))) continue;  // apps/ and anything else that is not an instance
-        std::string id = name == "0" ? "default" : name;
+        const bool ut = hasUtData(l.dataHome);
+        if (name == "0" && ut) continue;  // "default" is apklayer/ut here
+        std::string id = name == "0" || (name == "ut" && ut) ? "default" : name;
         auto pid = readFile(join(l.stateHome, "apklayer/" + id + "/stack.pid"));
-        printf("%s\t%d\t%d\t%s\t%d\n", id.c_str(), pid && alive(atoi(pid->c_str())) ? 1 : 0, binderReady(root, id) ? 1 : 0, root.c_str(), exists(join(l.stateHome, "apklayer/" + id + "/autostart")) ? 1 : 0);
+        printf("%s\t%d\t%d\t%s\t%d\t%d\n", id.c_str(), pid && alive(atoi(pid->c_str())) ? 1 : 0, binderReady(root, id) ? 1 : 0, root.c_str(), exists(join(l.stateHome, "apklayer/" + id + "/autostart")) ? 1 : 0, exists(join(l.stateHome, "apklayer/" + id + "/idle-stop")) ? 1 : 0);
     }
 }
 
 int instanceCommand(const Layout& l, const std::string& action, const std::string& id) {
-    if (!validInstanceId(id) || (action == "remove" && id == "default")) die("not an instance name one may " + action + ": " + id + " (letters, digits, - and _)");
+    if (!validInstanceId(id) || (action == "remove" && (id == "default" || (id == "ut" && hasUtData(l.dataHome))))) die("not an instance name one may " + action + ": " + id + " (letters, digits, - and _)");
     if (action == "create") {
         Instance inst = Instance::open(l, id);
         printf("created\t%s\n", inst.root.c_str());
@@ -162,13 +223,15 @@ int instanceCommand(const Layout& l, const std::string& action, const std::strin
         }
         return 0;
     }
-    if (action != "remove") die("instance create|remove <id>");
+    if (action == "wipe") return wipeInstance(l, id == "ut" && hasUtData(l.dataHome) ? "default" : id);
+    if (action != "remove") die("instance create|remove|wipe <id>");
     if (!isDir(join(l.dataHome, "apklayer/" + id))) die("no such instance: " + id);
     Instance inst = Instance::open(l, id);
     bool kernel = !userspaceBinder(inst.root);
     if (stackRunning(inst)) stopStack(l, inst);
     for (const std::string& app : listDir(join(inst.root, "app-data"))) reclaim(join(inst.root, "app-data/" + app));  // the sandbox's app uids own these
     for (const std::string& tmp : listDir(inst.tmpDir())) reclaim(join(inst.tmpDir(), tmp));
+    reclaim(join(inst.root, "data/system/users"));  // and SettingsProvider's directory there
     for (const std::string& dir : {inst.root, join(l.stateHome, "apklayer/" + id), inst.runtimeDir}) removeTree(dir);  // not $APKLAYER_LOGS: a test's own directory
     printf("apklayer: removed instance %s%s\n", id.c_str(), kernel ? " (its kernel binder devices stay until the next reboot)" : "");
     return 0;
@@ -243,25 +306,27 @@ int settingsCommand(const Layout& l, const Instance& inst, const std::vector<std
         {"night", std::regex("yes|no")}, {"accent", std::regex("#?[0-9a-fA-F]{6}")}, {"contrast", std::regex("high|normal")},
         {"animations", std::regex("on|off")}, {"font-scale", std::regex("[0-3](\\.[0-9]+)?")}, {"locale", std::regex("[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*")},
         {"timezone", std::regex("[A-Za-z0-9_+/-]+")}, {"time-format", std::regex("12|24")},
+        {"render-own", std::regex("on|off")},  // only as render-own.<package>; off (the default): that app's own render-*.<package> and framegen.<package> stay stored but are not used (cli/run.cpp)
+        {"window-open", std::regex("auto|normal|maximized|fullscreen")},  // how an app's window opens (cli/run.cpp)
         {"window-mode", std::regex("auto|mobile|desktop")}, {"navbar", std::regex("auto|on|off")}, {"car", std::regex("yes|no")}, {"driving", std::regex("yes|no")}, {"car-density", std::regex("1[0-9][0-9]|200")}, {"autofill-service", std::regex("[A-Za-z0-9_.$/]+")}, {"credential-provider", std::regex("[A-Za-z0-9_.$/]+")},
-        // render-filter: sharp (FSR 1), sgsr1 (one SGSR 1 pass; fast is its old name, still accepted), neural and off; unset is sgsr1 where there is no dedicated GPU, else sharp; auto, nis, sgsr, lanczos, anime4k and the key render-phases are removed features, still accepted (and read as sharp / ignored) so old settings and scripts keep working
-        {"render-scale", std::regex("(200|1[0-9][0-9]|[3-9][0-9])")}, {"render-filter", std::regex("sharp|sgsr1|fast|neural|off|auto|nis|sgsr|lanczos|anime4k")}, {"render-phases", std::regex("[1-4]")}, {"render-aa", std::regex(".*")}, {"render-calm", std::regex(".*")}, {"render-text", std::regex(".*")}, {"render-sharpness", std::regex("off|low|medium|high")}, {"framegen", std::regex("off|2|3|4|max")}};  // framegen: off (default) or the frame-generation multiplier 2/3/4 (the shell, framegen.c); read at the app's next start, like render-*  // percent, 30..200 for every filter (the shell, MSG_RENDER_SCALE); render-aa, render-calm and render-text are removed features (anti-aliasing is always CMAA2 ultra), still accepted and ignored; above 100 renders larger than the window and shrinks it
+        // render-filter: sgsr1 (one SGSR 1 pass; fast is its old name, still accepted), neural and off (the default); sharp (FSR 1), auto, nis, sgsr, lanczos, anime4k and the key render-phases are removed features, still accepted (and read as sgsr1 / ignored) so old settings and scripts keep working
+        {"render-scale", std::regex("(200|1[0-9][0-9]|[3-9][0-9])")}, {"render-filter", std::regex("sgsr1|neural|off|fast|sharp|auto|nis|sgsr|lanczos|anime4k")}, {"render-phases", std::regex("[1-4]")}, {"render-aa", std::regex(".*")}, {"render-calm", std::regex(".*")}, {"render-text", std::regex(".*")}, {"render-sharpness", std::regex("off|low|medium|high")}, {"framegen", std::regex("off|2|4|6")}};  // framegen: off (default) or the frame-generation multiplier 2/4/6 (the shell, framegen.c); read at the app's next start, like render-*  // percent, 30..200 for every filter (the shell, MSG_RENDER_SCALE); render-aa, render-calm and render-text are removed features (anti-aliasing is always CMAA2 ultra), still accepted and ignored; above 100 renders larger than the window and shrinks it
     auto own = propLines(file);
     if (args.empty() || (args[0] == "list" && args.size() == 1)) {
         for (const auto& [k, v] : own) printf("%s\t%s\n", clean(k).c_str(), clean(v).c_str());
         return 0;
     }
     const std::string& action = args[0];
-    if (!((action == "set" && args.size() == 3) || (action == "unset" && args.size() == 2)) || !(keys.count(args[1]) || args[1].rfind("window-mode.", 0) == 0 || args[1].rfind("render-scale.", 0) == 0 || args[1].rfind("render-filter.", 0) == 0 || args[1].rfind("render-phases.", 0) == 0 || args[1].rfind("render-aa.", 0) == 0 || args[1].rfind("render-calm.", 0) == 0 || args[1].rfind("render-text.", 0) == 0 || args[1].rfind("render-sharpness.", 0) == 0 || args[1].rfind("framegen.", 0) == 0))
-        die("settings [list] | set KEY VALUE | unset KEY; keys: night yes|no, accent #rrggbb, contrast high|normal, animations on|off, "
-            "font-scale <float>, locale <BCP-47>, timezone <tz id>, time-format 12|24, window-mode[.<package>] auto|mobile|desktop, navbar auto|on|off, autofill-service <package>[/<service class>], credential-provider <package>[/<service class>], render-scale[.<package>] 30..200, render-filter[.<package>] sharp|sgsr1|neural|off, render-sharpness[.<package>] off|low|medium|high, framegen[.<package>] off|2|3|4|max");
-    const std::string keyName = args[1].rfind("window-mode.", 0) == 0 ? "window-mode" : args[1].rfind("render-scale.", 0) == 0 ? "render-scale" : args[1].rfind("render-filter.", 0) == 0 ? "render-filter" : args[1].rfind("render-phases.", 0) == 0 ? "render-phases" : args[1].rfind("render-aa.", 0) == 0 ? "render-aa" : args[1].rfind("render-calm.", 0) == 0 ? "render-calm" : args[1].rfind("render-text.", 0) == 0 ? "render-text" : args[1].rfind("render-sharpness.", 0) == 0 ? "render-sharpness" : args[1].rfind("framegen.", 0) == 0 ? "framegen" : args[1];
+    if (!((action == "set" && args.size() == 3) || (action == "unset" && args.size() == 2)) || !((keys.count(args[1]) && args[1] != "render-own") || args[1].rfind("render-own.", 0) == 0 || args[1].rfind("window-mode.", 0) == 0 || args[1].rfind("window-open.", 0) == 0 || args[1].rfind("render-scale.", 0) == 0 || args[1].rfind("render-filter.", 0) == 0 || args[1].rfind("render-phases.", 0) == 0 || args[1].rfind("render-aa.", 0) == 0 || args[1].rfind("render-calm.", 0) == 0 || args[1].rfind("render-text.", 0) == 0 || args[1].rfind("render-sharpness.", 0) == 0 || args[1].rfind("framegen.", 0) == 0))
+        die("settings [list] | set KEY VALUE | unset KEY; keys: render-own.<package> on|off, night yes|no, accent #rrggbb, contrast high|normal, animations on|off, "
+            "font-scale <float>, locale <BCP-47>, timezone <tz id>, time-format 12|24, window-mode[.<package>] auto|mobile|desktop, window-open[.<package>] auto|normal|maximized|fullscreen, navbar auto|on|off, autofill-service <package>[/<service class>], credential-provider <package>[/<service class>], render-scale[.<package>] 30..200, render-filter[.<package>] sgsr1|neural|off, render-sharpness[.<package>] off|low|medium|high, framegen[.<package>] off|2|4|6");
+    const std::string keyName = args[1].rfind("render-own.", 0) == 0 ? "render-own" : args[1].rfind("window-mode.", 0) == 0 ? "window-mode" : args[1].rfind("window-open.", 0) == 0 ? "window-open" : args[1].rfind("render-scale.", 0) == 0 ? "render-scale" : args[1].rfind("render-filter.", 0) == 0 ? "render-filter" : args[1].rfind("render-phases.", 0) == 0 ? "render-phases" : args[1].rfind("render-aa.", 0) == 0 ? "render-aa" : args[1].rfind("render-calm.", 0) == 0 ? "render-calm" : args[1].rfind("render-text.", 0) == 0 ? "render-text" : args[1].rfind("render-sharpness.", 0) == 0 ? "render-sharpness" : args[1].rfind("framegen.", 0) == 0 ? "framegen" : args[1];
     if (action == "set" && !std::regex_match(args[2], keys.at(keyName))) die("not a value for " + args[1] + ": " + args[2]);
     std::string text;
     for (const auto& [k, v] : own) if (k != args[1]) text += k + "=" + v + "\n";
     if (action == "set") text += args[1] + "=" + args[2] + "\n";
     if (!writeFile(file, text)) die("cannot write " + file);
-    bool applied = keyName != "render-scale" && keyName != "render-filter" && keyName != "render-phases" && keyName != "render-aa" && keyName != "render-calm" && keyName != "render-text" && keyName != "render-sharpness" && keyName != "framegen" && settingsChanged(l, inst);  // the render scale and filter and framegen are read when an app starts
+    bool applied = keyName != "render-own" && keyName != "window-open" && keyName != "render-scale" && keyName != "render-filter" && keyName != "render-phases" && keyName != "render-aa" && keyName != "render-calm" && keyName != "render-text" && keyName != "render-sharpness" && keyName != "framegen" && settingsChanged(l, inst);  // the render scale and filter and framegen are read when an app starts
     printf("apklayer: %s %s for instance %s (%s)\n", args[1].c_str(), action == "set" ? "set" : "unset", inst.id.c_str(), applied ? "applied now" : "from the app's next start");
     return 0;
 }

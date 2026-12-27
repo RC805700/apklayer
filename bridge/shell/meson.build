@@ -5,8 +5,6 @@ cairo_dep = dependency('cairo', required: host_machine.system() == 'linux')
 xkb_dep = dependency('xkbcommon', required: host_machine.system() == 'linux')
 wl_cursor_dep = dependency('wayland-cursor', required: host_machine.system() == 'linux')
 scanner = find_program('wayland-scanner', required: host_machine.system() == 'linux')
-xcb_deps = [dependency('xcb', required: false), dependency('xcb-xfixes', required: false)]  # the X CLIPBOARD bridge of the nested route (xclip.c)
-xcb_ok = xcb_deps[0].found() and xcb_deps[1].found()
 gio_shell_dep = dependency('gio-2.0', required: host_machine.system() == 'linux')  # Maliit's D-Bus: the on-screen keyboard of Lipstick and Lomiri (maliit.c)
 if wl_client_dep.found() and wl_protos_dep.found() and xkb_dep.found() and cairo_dep.found() and scanner.found() and gio_shell_dep.found()
   protodir = wl_protos_dep.get_variable(pkgconfig: 'pkgdatadir')
@@ -45,7 +43,7 @@ if wl_client_dep.found() and wl_protos_dep.found() and xkb_dep.found() and cairo
   sharpen_deps = []
   sharpen_args = []
   if egl_dep.found() and gbm_dep.found() and gles_dep.found()
-    sharpen_src = ['sharpen.c', 'sharpen_fg.c', 'sharpen_smaa.c', 'sharpen_cmaa.c', 'sharpen_temporal.c', 'sharpen_nn.c', 'sharpen_flow.c', 'sharpen_gputime.c']
+    sharpen_src = ['sharpen.c', 'sharpen_fg.c', 'sharpen_smaa.c', 'sharpen_cmaa.c', 'sharpen_temporal.c', 'sharpen_nn.c', 'sharpen_flow.c', 'sharpen_obj.c', 'sharpen_gputime.c', 'sharpen_still.c', 'sharpen_ahead.c', 'sharpen_stand.c', 'sharpen_reset.c']
     sharpen_deps = [egl_dep, gbm_dep, gles_dep]
     sharpen_args = ['-DHAVE_SHARPEN']
   endif
@@ -65,15 +63,44 @@ if wl_client_dep.found() and wl_protos_dep.found() and xkb_dep.found() and cairo
     sharpen_args += ['-DHAVE_SHARPEN_ZFG']
   endif
   if sharpen_src.length() > 0  # the pass alone, for tests/vm/sharpen.py (not installed)
-    executable('sharpen-test', ['../../tests/hals/sharpen-test.c', sharpen_src], dependencies: sharpen_deps + [dependency('threads'), meson.get_compiler('c').find_library('m')], c_args: sharpen_args, override_options: ['cpp_std=c++20'])
+    sharpen_test = executable('sharpen-test', ['../../tests/hals/sharpen-test.c', sharpen_src], dependencies: sharpen_deps + [dependency('threads'), meson.get_compiler('c').find_library('m')], c_args: sharpen_args, override_options: ['cpp_std=c++20'])
+    sharpen_win_test = executable('sharpen-win-test', ['../../tests/native/sharpen-win.c', generated], objects: sharpen_test.extract_objects(sharpen_src), include_directories: include_directories('.'),
+        dependencies: sharpen_deps + [cairo_dep, wl_client_dep, xkb_dep, dependency('threads'), meson.get_compiler('c').find_library('m')], c_args: sharpen_args, link_language: 'cpp')
+    test('sharpen-win', sharpen_win_test, suite: 'shell', timeout: 30)  # the filter's window side over a fake Wayland: a resize never shows a slot's old wl_buffer
+    foreach n : ['reset', 'reset-neural', 'reset-silent']
+      test('sharpen-win-' + n, sharpen_win_test, args: [n], suite: 'shell', timeout: 30)  # injected GPU resets: every frame shown, the filter made anew
+    endforeach
+    framegen_life = executable('framegen-life-test', ['../../tests/native/framegen-life.c', vk_inc.length() > 0 ? '../../tests/native/vk-fault.c' : [], 'dmabuf.c', 'sharpen_win.c', 'framegen.c', 'framegen_clock.c', 'framecb.c', generated], objects: sharpen_test.extract_objects(sharpen_src),
+        include_directories: include_directories('.'), dependencies: sharpen_deps + [cairo_dep, wl_client_dep, xkb_dep, dependency('threads'), meson.get_compiler('c').find_library('m')], c_args: sharpen_args, link_language: 'cpp',
+        link_args: vk_inc.length() > 0 ? ['-Wl,--wrap=dlsym', '-Wl,--wrap=eglGetProcAddress', '-Wl,--wrap=glFinish'] : [])
+    foreach n, args : {'filter': ['LIFE_FILTER=1', 'LIFE_RESIZE=20'], 'native': ['LIFE_FILTER=0'], 'resize': ['LIFE_FILTER=0', 'LIFE_RESIZE=20'], 'close': ['LIFE_FILTER=0', 'LIFE_CLOSE=400'], 'reset': ['LIFE_FILTER=1', 'APKLAYER_GPU_RESET_TEST=300,2']}
+      test('framegen-life-' + n, framegen_life, args: args, suite: 'shell', timeout: 60, is_parallel: false)  # frame generation over a fake compositor: every app buffer goes back once, nothing is left after the windows
+    endforeach
+    # the pass takes 1.2 s longer: another process filters until then (sharpen_stand.c), also when it dies, hangs, or its window is resized or closed
+    foreach n, args : {'': ['LIFE_STAND=60'], '-resize': ['LIFE_STAND=30', 'LIFE_RESIZE=20'], '-close': ['LIFE_CLOSE=900'], '-die': ['LIFE_STAND=10', 'APKLAYER_FILTER_STANDIN_FAIL=die@10'],
+                       '-hang': ['LIFE_STAND=10', 'LIFE_STARVED=4', 'APKLAYER_FILTER_STANDIN=1,0,2500', 'LIFE_SECS=8', 'APKLAYER_FILTER_STANDIN_FAIL=hang@10'], '-late': ['APKLAYER_FILTER_STANDIN_FAIL=hang@1']}
+      test('framegen-life-standin' + n, framegen_life, args: ['LIFE_FILTER=1', 'LIFE_SLOW=900', 'LIFE_SECS=5', 'APKLAYER_FILTER_STANDIN=1,0,1200'] + args, suite: 'shell', timeout: 60, is_parallel: false)
+    endforeach
+    if vk_inc.length() > 0  # injected Vulkan failures under ZeroFG (vk-fault.c): the app's frames go on, ZeroFG comes back, nothing is left
+      foreach n, f : {'lost': 'lost@100', 'submit': 'submit@100', 'stall': 'hang@100,2000', 'import': 'import@8,3', 'alloc': 'alloc@5,3', 'device': 'device@1', 'fencefd': 'fencefd@100,20'}
+        test('framegen-life-vk-' + n, framegen_life, args: ['LIFE_FILTER=0', 'LIFE_ROUNDS=1', 'LIFE_SECS=8', 'LIFE_SLOW=1500', 'LIFE_STARVED=4', 'LIFE_VK_BACK=1', 'APKLAYER_FRAMEGEN_ZFG_RETRY=0.5', 'LIFE_VK=' + f],
+            suite: 'shell', timeout: 60, is_parallel: false)
+      endforeach
+      test('framegen-life-vk-hang', framegen_life, args: ['LIFE_FILTER=0', 'LIFE_ROUNDS=1', 'LIFE_SECS=16', 'LIFE_SLOW=1500', 'LIFE_STARVED=4', 'LIFE_VK_BACK=2', 'APKLAYER_FRAMEGEN_ZFG_RETRY=0.5', 'LIFE_VK=hang@100,5000'],
+          suite: 'shell', timeout: 60, is_parallel: false)  # past the first retry: ZeroFG gets a new device
+      test('framegen-life-vk-resize', framegen_life, args: ['LIFE_FILTER=0', 'LIFE_ROUNDS=1', 'LIFE_SECS=8', 'LIFE_SLOW=1500', 'LIFE_STARVED=4', 'LIFE_RESIZE=20', 'APKLAYER_FRAMEGEN_ZFG_RETRY=0.5', 'LIFE_VK=hang@100,4000'],
+          suite: 'shell', timeout: 60, is_parallel: false)  # its buffers go while its work hangs: the main loop does not wait for that
+      test('framegen-life-vk-close', framegen_life, args: ['LIFE_FILTER=0', 'LIFE_ROUNDS=1', 'LIFE_SECS=8', 'LIFE_SLOW=1500', 'LIFE_STARVED=4', 'LIFE_CLOSE=1200', 'APKLAYER_FRAMEGEN_ZFG_RETRY=0.5', 'LIFE_VK=hang@100,3000'],
+          suite: 'shell', timeout: 60, is_parallel: false)  # windows closed while ZeroFG's work hangs
+    endif
   endif
   test('window-mode', executable('window-mode-test', ['../../tests/native/window-mode.c', generated], include_directories: include_directories('.'),
-      dependencies: [cairo_dep, gio_shell_dep, wl_client_dep, wl_cursor_dep, xkb_dep, meson.get_compiler('c').find_library('m')], link_args: ['-Wl,--unresolved-symbols=ignore-all']),
+      dependencies: [cairo_dep, gio_shell_dep, wl_client_dep, wl_cursor_dep, xkb_dep, meson.get_compiler('c').find_library('m')], pie: false, link_args: ['-no-pie', '-Wl,--unresolved-symbols=ignore-all']),  # in a PIE ld makes R_*_NONE PLT relocations of them, which ld.so refuses
     suite: 'shell', timeout: 30)  # WM_AUTO by session and panel (issue #8), meson test -C b --suite shell
   executable('apklayer-shell',
-    ['main.c', 'client.c', 'window.c', 'geometry.c', 'pointer.c', 'pointerlock.c', 'keyboard.c', 'registry.c', 'clipboard.c', 'clipboard_rich.c', 'xclip.c', 'textinput.c', 'touch.c', 'decor.c', 'decor_draw.c', 'navbar.c', 'navbar_draw.c', 'mobile.c', 'appinfo.c', 'dmabuf.c', 'dmabuf_shm.c', 'feedback.c', 'splash.c', 'vsync.c', 'testinput.c', 'activation.c', 'decoration.c', 'wlegl.c', 'wlshell.c', 'maliit.c', 'tablet.c', 'gamepad.c', 'keymap.c', 'keymap_edit.c', 'keymap_overlay.c', 'perf.c', 'sharpen_win.c', 'framegen.c', 'framegen_clock.c', 'framecb.c', sharpen_src, generated],
-    dependencies: [dependency('threads'), cairo_dep, gio_shell_dep, wl_client_dep, wl_cursor_dep, xkb_dep, sharpen_deps, xcb_ok ? xcb_deps : [], meson.get_compiler('c').find_library('m')],  # hypot (splash.c): glibc 2.39 (Ubuntu 24.04) does not pull libm in by itself
-    c_args: ['-Werror=incompatible-pointer-types', '-Werror=implicit-function-declaration', sharpen_args] + (xcb_ok ? ['-DHAVE_XCB'] : []),
+    ['main.c', 'client.c', 'window.c', 'geometry.c', 'pointer.c', 'pointerlock.c', 'keyboard.c', 'registry.c', 'clipboard.c', 'clipboard_rich.c', 'dragicon.c', 'lomiri_clip.c', 'textinput.c', 'touch.c', 'decor.c', 'decor_draw.c', 'navbar.c', 'navbar_draw.c', 'mobile.c', 'appinfo.c', 'dmabuf.c', 'dmabuf_shm.c', 'feedback.c', 'splash.c', 'vsync.c', 'testinput.c', 'activation.c', 'decoration.c', 'wlegl.c', 'wlshell.c', 'maliit.c', 'tablet.c', 'gamepad.c', 'keymap.c', 'keymap_edit.c', 'keymap_overlay.c', 'perf.c', 'sharpen_win.c', 'framegen.c', 'framegen_clock.c', 'framecb.c', sharpen_src, generated],
+    dependencies: [dependency('threads'), cairo_dep, gio_shell_dep, wl_client_dep, wl_cursor_dep, xkb_dep, sharpen_deps, meson.get_compiler('c').find_library('m')],  # hypot (splash.c): glibc 2.39 (Ubuntu 24.04) does not pull libm in by itself
+    c_args: ['-Werror=incompatible-pointer-types', '-Werror=implicit-function-declaration', sharpen_args],
     override_options: ['cpp_std=c++20'],
     install: true, install_dir: pkg_lib / 'bridge/shell')
 endif

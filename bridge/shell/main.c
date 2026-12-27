@@ -1,5 +1,6 @@
 /* apklayer-shell entry point: Wayland connection, listening socket, event loop. */
 #include "shell.h"
+#include "appinfo.h"
 
 /* state shared between the modules (declared in shell.h) */
 struct wl_display *display;
@@ -40,12 +41,14 @@ static int listen_socket(const char *path)
 
 int main(int argc, char **argv)
 {
+#ifdef HAVE_SHARPEN
+    if (argc > 1 && !strcmp(argv[1], "--stand-in")) return sharpen_stand_main(argc, argv);  /* another process of the render filter (sharpen_stand.c) */
+#endif
     int query_gpu = argc == 2 && !strcmp(argv[1], "--compositor-gpu");  /* print the compositor's GPU and exit (cli/gpus.cpp) */
     /* print its 8888 modifiers instead and exit (cli/gpus.cpp): asked by an environment variable on --compositor-gpu, so that a shell without this
      * query answers with its GPU and exits too (an unknown argument would start it in full, and the CLI would wait for it for ever) */
     const char *qenv = getenv("APKLAYER_SHELL_QUERY");
     int query_mods = query_gpu && qenv && !strcmp(qenv, "modifiers");
-    if (query_gpu && qenv && !strcmp(qenv, "devtype")) return print_compositor_devtype();  /* the GPUs' kind (cli/gpus.cpp): Vulkan only, no Wayland */
     int query_display = argc == 2 && !strcmp(argv[1], "--display-info");  /* print the density and style apps get, and exit (cli/stack.cpp) */
     const char *rt = getenv("XDG_RUNTIME_DIR");
     if (!rt) { fprintf(stderr, "[shell] XDG_RUNTIME_DIR is not set\n"); return 1; }
@@ -74,7 +77,6 @@ int main(int argc, char **argv)
     if (!compositor || !shm || (!wm_base && !wl_shell_global)) { fprintf(stderr, "[shell] missing Wayland globals\n"); return 1; }
 
     clipboard_init();
-    xclip_init();
     gamepad_init();
     int lfd = listen_socket(path);
     fprintf(stderr, "[shell] listening on %s\n", path);
@@ -101,7 +103,6 @@ int main(int argc, char **argv)
         gamepad_pollfds(pfd + n);
         n += GAMEPAD_FDS;
         { int wfd = sharpen_win_fd(); if (wfd >= 0) pfd[n++] = (struct pollfd){ .fd = wfd, .events = POLLIN }; }  /* the render filter's job is done (drained by sharpen_win_poll) */
-        { int xfd = xclip_fd(); if (xfd >= 0) pfd[n++] = (struct pollfd){ .fd = xfd, .events = POLLIN }; }  /* X CLIPBOARD (xclip.c) */
         int cbase = n;
         for (int i = 0; i < MAX_CLIENTS; i++) {
             if (clients[i].fd < 0) continue;
@@ -111,6 +112,7 @@ int main(int argc, char **argv)
         { int st = sharpen_win_timeout(); if (st >= 0 && (timeout < 0 || st < timeout)) timeout = st; }  /* the render filter's helper */
         { int vt = vsync_timeout(); if (vt >= 0 && (timeout < 0 || vt < timeout)) timeout = vt; }  /* requests the compositor does not answer */
         { int pt = pointer_motion_timeout(); if (pt >= 0 && (timeout < 0 || pt < timeout)) timeout = pt; }  /* a coalesced pointer motion waits for the frame's end */
+        { int nt = wlegl_nudge_timeout(); if (nt >= 0 && (timeout < 0 || nt < timeout)) timeout = nt; }
         { int kt = keymap_timeout(); if (kt >= 0 && (timeout < 0 || kt < timeout)) timeout = kt; }  /* timed fingers of the key mapping */
         if (repeat_key >= 0) {
             long long wait = repeat_next_ms - now_ms();
@@ -127,10 +129,10 @@ int main(int argc, char **argv)
         }
         wl_display_dispatch_pending(display);
         sharpen_win_poll();
-        xclip_poll();
         pointer_motion_due();
         keymap_tick();
         vsync_due();
+        wlegl_nudge_due();
         clipboard_dispatch(pfd + 2);
         maliit_dispatch(pfd + 2 + CLIPBOARD_FDS);
         gamepad_dispatch(pfd + 2 + CLIPBOARD_FDS + MALIIT_FDS);
@@ -144,7 +146,7 @@ int main(int argc, char **argv)
             struct client *c = NULL;
             for (int i = 0; i < MAX_CLIENTS && !c; i++)
                 if (clients[i].fd < 0) c = &clients[i];
-            if (c && cfd >= 0) { memset(c, 0, sizeof *c); c->fd = cfd; }
+            if (c && cfd >= 0) { memset(c, 0, sizeof *c); c->fd = cfd; c->foreign = appinfo_peer_foreign(cfd); }
             else if (cfd >= 0) close(cfd);
         }
         for (int i = cbase; i < n; i++) {
@@ -153,6 +155,7 @@ int main(int argc, char **argv)
         }
     }
     fprintf(stderr, "[shell] Wayland connection lost\n");
-    return 1;
+    fflush(NULL);
+    _exit(1);  /* no exit handlers: the GL driver's crashed beside a filter being prepared on its thread */
 }
 

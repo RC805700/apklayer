@@ -5,6 +5,7 @@
 #else
 #include "shell.h"
 #endif
+#include "appinfo.h"
 #include <sys/uio.h>
 
 /* ---- sending to apps ---- */
@@ -133,15 +134,32 @@ static void client_drop(struct client *c)
 static void client_message(struct client *c, uint32_t type, const uint8_t *p, uint32_t len)
 {
     const int32_t *v = (const int32_t *)p;
+    if (c->foreign && !c->known && type != MSG_HELLO) return;  /* nothing for a sandboxed app before it is who it says */
     switch (type) {
-    case MSG_HELLO:
+    case MSG_HELLO: {
         if (len < 4) return;
         c->pid = v[0];
         snprintf(c->pkg, sizeof c->pkg, "%.*s", (int)(len - 4), (const char *)p + 4);
+        c->known = !c->foreign || appinfo_peer_is(c->fd, c->pkg);
+        if (!c->known) {
+            fprintf(stderr, "[shell] refused: a sandboxed client (pid %d) calls itself %s\n", c->pid, c->pkg);
+            c->pkg[0] = 0;
+            return;
+        }
         fprintf(stderr, "[shell] %s (pid %d) connected\n", c->pkg, c->pid);
+        const uint8_t *sep = memchr(p + 4, 0, len - 4);
+        c->dialog_app[0] = 0;
+        if (sep && !strcmp(c->pkg, "apklayer.installer")) {
+            size_t n = (p + len) - (sep + 1);
+            if (n < sizeof c->dialog_app) {
+                memcpy(c->dialog_app, sep + 1, n);
+                c->dialog_app[n] = 0;
+            }
+        }
         display_refresh_changed();
         gamepad_client_hello(c);
         break;
+    }
     case MSG_WINDOW_CREATE: {
         if (len < 13 || len - 12 >= 1024) return;
         char text[1024];                        /* "path\0title", copied by length */
@@ -178,8 +196,8 @@ static void client_message(struct client *c, uint32_t type, const uint8_t *p, ui
         struct window *w = len >= 80 ? window_find(c, v[0]) : NULL;
         int nplanes = len >= 80 ? v[5] : 0;
         if (nplanes < 0 || nplanes > 4 || nplanes > c->nfds) nplanes = 0;
-        if (w) { w->filter = len >= 84 && (v[20] & 1); w->neural = len >= 84 && ((v[20] >> 18) & 1); w->fast = len >= 84 && ((v[20] >> 19) & 1);  /* bit 19: render-filter fast (sharpen_fast.h) */  /* FSR 1; bits 1-10 and bit 17 are unused (once render-text, render-aa and render-calm: ignored) */ w->sharpl = len >= 84 ? (v[20] >> 11) & 7 : 0; w->framegen = len >= 84 ? (v[20] >> 14) & 7 : 0;  /* bits 14-16: frame-generation multiplier (framegen.c) */
-            { const char *fge = getenv("APKLAYER_FRAMEGEN"); if (fge && *fge) { int n = !strcmp(fge, "max") ? 7 : atoi(fge); if ((n >= 1 && n <= 4) || n == 7) w->framegen = n; } }  /* apklayer patch: shell-side override, lets a build run framegen against a HAL that does not pack bits 14-16 (local test) */
+        if (w) { w->filter = len >= 84 && (v[20] & 1); w->neural = len >= 84 && ((v[20] >> 18) & 1);  /* SGSR 1 unless neural; bits 1-10, 17 and 19 are ignored (once render-text, render-aa, render-calm and render-filter fast) */ w->sharpl = len >= 84 ? (v[20] >> 11) & 7 : 0; w->framegen = len >= 84 ? (v[20] >> 14) & 7 : 0;  /* bits 14-16: frame-generation multiplier (framegen.c) */
+            { const char *fge = getenv("APKLAYER_FRAMEGEN"); if (fge && *fge) { int n = !strcmp(fge, "max") ? 7 : atoi(fge); if ((n >= 1 && n <= 4) || n == 6 || n == 7) w->framegen = n; } }  /* apklayer patch: shell-side override, lets a build run framegen against a HAL that does not pack bits 14-16 (local test) */
             if (w->framegen != w->fg_said) { w->fg_said = w->framegen; display_refresh_changed(); vsync_source_changed(); }  /* framegen on: the app's vsync uncapped (vsync.c) */
             window_dmabuf_frame(w, v, c->fds, nplanes); }
         else if (len >= 80) send_msg(c, MSG_DMABUF_RELEASE, (int32_t[]){ v[0], v[1] }, 2);  /* its window is gone: the buffer goes back anyway, or the app waits for it forever (a closed window must not hang the process) */
@@ -215,6 +233,7 @@ static void client_message(struct client *c, uint32_t type, const uint8_t *p, ui
         c->window_mode = v[1] + 1;
         int pref = len >= 12 && v[2] >= NB_AUTO && v[2] <= NB_OFF ? v[2] : NB_AUTO, pref_changed = pref != c->navbar_pref;
         c->navbar_pref = pref;
+        if (len >= 16 && v[3] >= WO_NORMAL && v[3] <= WO_AUTO) c->window_open = v[3];
         struct window *w = window_find_input(c, v[0]);
         if (w) w->navbar_pref = pref;
         if (w && (w->mode != v[1] || pref_changed)) window_set_mode(w, v[1]);
@@ -227,7 +246,7 @@ static void client_message(struct client *c, uint32_t type, const uint8_t *p, ui
     }
     case MSG_FULLSCREEN: {
         struct window *w = len >= 8 ? window_find_input(c, v[0]) : NULL;
-        if (w) window_set_fullscreen(w, v[1]);
+        if (w && (v[1] || !w->keep_fullscreen)) window_set_fullscreen(w, v[1]);  /* a window opened fullscreen stays so when the app shows its bars again */
         break;
     }
     case MSG_NAVBAR_LAYER: {
@@ -246,8 +265,11 @@ static void client_message(struct client *c, uint32_t type, const uint8_t *p, ui
     case MSG_GAMEMODE:
         if (len >= 4) window_gamemode(v[0]);
         break;
+    case MSG_PREPARE:
+        if (len >= 4) sharpen_win_ahead(v[0]);
+        break;
     case MSG_ACTIVATE:
-        activate_message(p, len);
+        activate_message(c, p, len);
         break;
     case MSG_TEST_INPUT:
         test_input(c, p, len);
@@ -257,6 +279,12 @@ static void client_message(struct client *c, uint32_t type, const uint8_t *p, ui
         break;
     case MSG_CLIPBOARD_SET_RICH:
         clipboard_set_rich(c, p, len);
+        break;
+    case MSG_DRAG_ICON:
+        dragicon_set(p, len);
+        break;
+    case MSG_DRAG_OUT:
+        clipboard_drag_out(c, p, len);
         break;
     case MSG_FRAME: {
         struct window *w = len >= 24 ? window_find(c, v[0]) : NULL;

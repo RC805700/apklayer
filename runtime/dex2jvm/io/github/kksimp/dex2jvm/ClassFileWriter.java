@@ -300,6 +300,8 @@ public final class ClassFileWriter {
 
     private final List<FieldWriter> fields = new ArrayList<>();
     private final List<MethodWriter> methods = new ArrayList<>();
+    /** Static Class fields whose DEX static_value is VALUE_TYPE ({name, type descriptor}), emitted in <clinit>. */
+    final List<String[]> staticClassValues = new ArrayList<>();
     private final List<Attr> attrs = new ArrayList<>();
 
     // BootstrapMethods entries, each {method handle cp index, argument cp indexes}.
@@ -604,6 +606,10 @@ public final class ClassFileWriter {
         FieldWriter f = new FieldWriter(this, fieldAccess, name, desc);
         fields.add(f);
         return f;
+    }
+
+    boolean hasMethod(String name, String desc) {
+        return methods.stream().anyMatch(m -> m.name.equals(name) && m.desc.equals(desc));
     }
 
     public MethodWriter addMethod(int methodAccess, String name, String desc) {

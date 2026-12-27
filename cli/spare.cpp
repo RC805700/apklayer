@@ -1,4 +1,6 @@
 #include "spare.h"
+
+#include "game_memory.h"
 #include "env.h"
 #include "run.h"
 #include "sandbox.h"
@@ -15,6 +17,7 @@
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -44,6 +47,13 @@ void removeEndedAotConfigurations(const std::string& dir) {
         struct stat st;
         if (stat(path.c_str(), &st) == 0 && now - st.st_mtime >= 600) unlink(path.c_str());
     }
+}
+
+// Each recording spare writes 100-130 MB when it ends, several at once, and only one of them becomes the cache: on an 8 GB phone that filled the
+// root filesystem (Droidian, 2026-12-23). Below this much free space nothing records (the launch starts without an AOT cache).
+bool roomToRecord(const std::string& dir) {
+    struct statvfs fs{};
+    return statvfs(dir.c_str(), &fs) != 0 || static_cast<unsigned long long>(fs.f_bavail) * fs.f_frsize >= 1536ull << 20;
 }
 
 bool sendWithFds(int fd, const std::string& text, const int* fds, int count) {
@@ -116,8 +126,8 @@ const char* const kKeyEnvPrefixes[] = {"APKLAYER_", "BIONIC_", "ANDROID_", "BERB
                                        "__GL", "__EGL", "__NV", "__VK", "EGL_", "VK_", "ANGLE_", "DRI_", "RADV_", "ANV_", "ZINK_", "TU_", "FD_", "PAN_", "LP_",
                                        "NV_", "GBM_", "PULSE_", "PIPEWIRE_", "GST_", "MALLOC_"};
 // What differs from launch to launch among those and the runtime never reads: the JOPTS (in argv, but the launch's own late ones), pipes of the
-// process that started the launch (the hub's ready pipe, a launch's started pipe)
-const std::set<std::string> kIgnoredEnv = {"APKLAYER_JOPTS", "APKLAYER_HUB_READY_FD", "APKLAYER_STARTED_FD"};
+// process that started the launch (the hub's ready pipe, a launch's started pipe), the launcher's own setting (cli/game_memory.h)
+const std::set<std::string> kIgnoredEnv = {"APKLAYER_JOPTS", "APKLAYER_HUB_READY_FD", "APKLAYER_STARTED_FD", "APKLAYER_GAME_MEMORY"};
 // APKLAYER_EXTRA_ETC (cli/env.cpp) is deliberately in the key: installing or removing Google's apps changes it, and that difference is what makes a
 // spare which loaded the old allowlists count as stale, so the next launch starts cold instead of serving a stale configuration.
 
@@ -232,6 +242,7 @@ void startAppSpare(const Layout& l, const Instance& inst, int afterFd, const std
 }
 
 void wakeAppSpare(const Layout& l, const Instance& inst) {
+    if (forwarded || gameRunning(inst)) return;  // told to stop (a game's launcher), or no spare beside a game
     int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
@@ -268,13 +279,17 @@ int runAppSpare(const Layout& l, const Instance& inst, int afterFd, const std::s
     fcntl(pair[1], F_SETFD, 0);
     Spawn jvm;
     jvm.argv = argv;
+    std::string trainingEnds;  // CdsDump writes it before the training JVM exits
     // JDK 25 without an AOT cache: this idle spare records, and trains headless (CdsDump.trainSpare); the key above has no part of it, so a launch can still take it
     for (const std::string& a : argv)
         if (a.rfind("-Dapklayer.cdsdump=", 0) == 0 && a.size() > 4 && a.compare(a.size() - 4, 4, ".aot") == 0) {
             std::string cache = a.substr(19);
-            removeEndedAotConfigurations(cache.substr(0, cache.rfind('/')));  // every app's leftovers, whether this one's cache exists or not
-            if (!exists(cache))
-                jvm.argv.insert(jvm.argv.begin() + 1, {"-XX:AOTMode=record", "-XX:AOTConfiguration=" + cache + "conf." + std::to_string(getpid())});
+            removeEndedAotConfigurations(cache.substr(0, cache.rfind('/')));  // every app's leftovers (once a cache exists: cli/cds.cpp)
+            if (!exists(cache) && roomToRecord(cache.substr(0, cache.rfind('/')))) {
+                std::string configuration = cache + "conf." + std::to_string(getpid());
+                trainingEnds = configuration + ".end";
+                jvm.argv.insert(jvm.argv.begin() + 1, {"-XX:AOTMode=record", "-XX:AOTConfiguration=" + configuration});
+            }
         }
     jvm.argv.push_back("--spare");
     jvm.env = ne.env;
@@ -305,6 +320,18 @@ int runAppSpare(const Layout& l, const Instance& inst, int afterFd, const std::s
         std::string message = receive(c, out, &count);
         // a spare told to end (its record's SIGTERM, which the corpus runner sends right before the next launch) is no launch's: that launch failed
         bool match = !forwarded && count == 3 && message.size() > key.size() && message.compare(0, key.size(), key) == 0 && message[key.size()] == '\0';
+        // the training run is exiting: the launch starts cold, and the JVM goes on to write its configuration (not killed as a stale spare is)
+        if (match && !trainingEnds.empty() && exists(trainingEnds)) {
+            for (int i = 0; i < count; i++) close(out[i]);
+            close(server);
+            unlink(socketPath(inst).c_str());
+            flock(lock, LOCK_UN);
+            sendWithFds(c, "stale it is ending (startup cache training)", nullptr, 0);
+            close(c);
+            waitpid(pid, nullptr, 0);
+            unlink(record.c_str());
+            return 0;
+        }
         if (match) {
             fflush(stdout);
             copyEarlyOutput(inst, out[0]);

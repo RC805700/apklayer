@@ -56,11 +56,16 @@ enum { MOUSE_MOTION = 0, MOUSE_BUTTON = 1, MOUSE_CAPTURE_LOST = 2 };
 #define MSG_TEXT_INPUT 6
 #define MSG_CLIPBOARD_SET 5
 #define MSG_CLIPBOARD_SET_RICH 60
+#define MSG_DRAG_OUT 61
+#define MSG_DRAG_ICON 62
 #define MSG_CLIPBOARD_RICH 130
 #define MSG_DROP 131
+#define MSG_DRAG 132
+#define MSG_PREPARE 23
 enum { EV_DOWN = 0, EV_UP = 1, EV_MOVE = 2, EV_HOVER = 3, EV_SECONDARY = 4, EV_KEY = 100 };
 #define KEYMETA_NAVBAR 0x40000000  /* MSG_KEY meta bit: the Back key is a navigation bar press (the host gives a haptic tick) */
 enum { WM_AUTO = 0, WM_DESKTOP = 1, WM_MOBILE = 2 };
+enum { WO_NORMAL = 0, WO_MAXIMIZED = 1, WO_FULLSCREEN = 2, WO_AUTO = 3 };
 enum { NB_AUTO = 0, NB_ON = 1, NB_OFF = 2 };
 enum { TEST_FOCUS, TEST_KEY, TEST_POINTER, TEST_TOUCH, TEST_TEXT, TEST_RESIZE, TEST_SCALE, TEST_MAXIMIZE, TEST_CLOSE, TEST_IME, TEST_OUTPUT, TEST_LAYOUT, TEST_WHEEL, TEST_PEN, TEST_SUSPEND, TEST_OVERLAY };
 #define MAX_CLIENTS 32
@@ -90,6 +95,9 @@ struct client {
     int dark;
     int window_mode;
     int navbar_pref;
+    int window_open;
+    int foreign, known;
+    char dialog_app[256];
 };
 
 struct dbuf {
@@ -132,7 +140,7 @@ struct window {
     int out_idx;                /* the monitor (RandR 1.5) the window was last configured on */
     int test_out_idx;           /* test input: a forced monitor index, -1: the real one */
     int navbar_pref;
-    int fullscreen, maximized;
+    int fullscreen, maximized, keep_fullscreen;
     int nav_hidden, nav_h, nav_layer;
     int input_type, ime_options;
     int text_input_enabled;
@@ -140,6 +148,7 @@ struct window {
     int ime_px;                /* app pixels the on-screen keyboard covers (CONFIGURE's keyboard field) */
     int dark;
     int filter, neural, fast, sharpl, framegen, fg_said;
+    uint32_t dbuf_held;         /* app buffers that came with a frame and were not given back yet */
     int proxy_id;
     struct client *proxy;
     char title[128];           /* the protocol title (attach/activate matching) */
@@ -218,6 +227,7 @@ void window_destroy(struct window *w);
 void window_frame(struct window *w, int buf, const int32_t *damage);
 void window_expose(struct window *w);
 void window_dmabuf_frame(struct window *w, const int32_t *m, const int *fds, int nfds);
+void window_dmabuf_release(struct window *w, int buf);
 void window_gralloc_frame(struct window *w, const int32_t *m, uint32_t len, const int *fds, int nfds);
 void window_gamemode(int on);
 int gamemode_wanted(void);
@@ -292,8 +302,12 @@ int sharpen_win_timeout(void);
 int sharpen_win_fd(void);
 int sharpen_win_show(struct window *w, int buf);
 void sharpen_win_new_frame(struct window *w, int buf);
+void sharpen_win_ahead(int neural);
 void sharpen_win_forget(struct window *w, int buf);
 void sharpen_win_destroy(struct window *w);
+int sharpen_win_own_pixels(const struct window *w, int bw, int bh, int ow, int oh);
+void sharpen_win_trim(struct window *w);
+int sharpen_win_busy(const struct window *w);
 int sharpen_win_buf_size(struct window *w, int buf, int *bw, int *bh);
 int sharpen_win_commit_blend(struct window *w, int slot, int fresh, int ow, int oh);
 struct sharpen *sharpen_win_sharpen(struct window *w);
@@ -309,7 +323,11 @@ int fgwin_want(const struct window *w);
 int fgwin_set(const struct window *w);
 int fgwin_picture(struct window *w, int slot, int fresh, int ow, int oh);
 void fgwin_poll(struct window *w);
-int fgwin_busy(struct window *w);
+int fgwin_timeout(struct window *w);
+int fgwin_idle_ms(const struct window *w);
+int fgwin_holds(const struct window *w, int buf);
+void fgwin_rate(struct window *w, int buf);
+void fgwin_destroy(struct window *w);
 int fgwin_upscales(const struct window *w);
 int fgwin_frame(struct window *w, int buf);   /* 1: frame generation took the frame */
 void framecb_timeout(int *timeout);   /* framecb_x11.c: the wait until the next refresh callback */
@@ -406,7 +424,9 @@ int ime_pollfds(struct pollfd *p);
 void ime_dispatch(struct pollfd *p);
 void text_input_send(struct window *w, int before, int after, const char *commit, const char *preedit);
 int ime_inject(struct window *w, const char *text, int preedit);
-void activate_message(const uint8_t *p, uint32_t len);
+void activate_message(struct client *c, const uint8_t *p, uint32_t len);
+void clipboard_drag_out(struct client *c, const uint8_t *p, uint32_t len);
+void dragicon_set(const uint8_t *p, uint32_t len);
 void test_input(struct client *c, const uint8_t *p, uint32_t len);
 long long now_ms(void);
 

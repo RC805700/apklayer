@@ -122,9 +122,10 @@ export component DragSlider {
     track := Rectangle {
         y: (root.height - self.height) / 2;
         height: 8px;
-        background: MaterialPalette.surface_container_highest;
+        background: MaterialPalette.outline_variant;  // seen on a filled card too
         border-radius: self.height / 2;
         Rectangle {
+            x: 0;
             width: thumb.x + root.thumb-size / 2;
             background: root.enabled ? MaterialPalette.primary : MaterialPalette.outline;
             border-radius: parent.border-radius;
@@ -196,12 +197,40 @@ export component BottomBar inherits Rectangle {
     }
 }
 
+// The navigation of a phone turned on its side: a column of icons at the left edge, so the page keeps the whole height.
+export component SideRail inherits Rectangle {
+    in property <[NavigationItem]> items;
+    in property <int> current-index;
+    callback index-changed(int);
+    width: 56px;
+    background: MaterialPalette.surface_container;
+    VerticalLayout {
+        for item[i] in root.items : Rectangle {
+            vertical-stretch: 1;
+            accessible-role: button;
+            accessible-label: item.text;
+            accessible-action-default => { root.index-changed(i); }
+            Rectangle {
+                width: 48px;
+                height: min(32px, parent.height);
+                border-radius: 16px;
+                background: i == root.current-index ? MaterialPalette.secondary_container : transparent;
+                Image { source: item.icon; width: 24px; height: 24px; colorize: MaterialPalette.on_surface; }
+            }
+            TouchArea { clicked => { root.index-changed(i); } }
+        }
+    }
+}
+
 // The window's width less the navigation rail, set by AppWindow: the one number every wrapping control sizes itself from (a control that read its
 // own width would loop with the layout that sizes it).
 export global Metrics {
     in-out property <length> content-width: 400px;
+    in-out property <bool> short: false;      // a phone turned on its side (< 420 dp high): a side rail, pages with their own columns
+    in-out property <bool> cramped: false;    // the hardware page has little room per card: long texts are cut to their first lines
     in-out property <bool> compact: true;     // the bottom bar and the floating button: the pager row keeps room for the button
     in-out property <int> cols: 1;            // columns of a page: one per ~640 dp, at most 3
+    in-out property <int> list-cols: 1;       // columns of a list of rows: two on a turned phone, which has the width and not the height
     in-out property <length> col-width: 400px;  // one column's width, at most 840 dp
     in-out property <length> page-max: 840px;   // the widest a page grows: its columns together
     // the margin each side of a page `w` wide (a layout's max-width alone leaves it at its preferred width)
@@ -276,12 +305,12 @@ export component PagerBar inherits Rectangle {
     changed pages => { if root.page >= root.pages { root.page = root.pages - 1; } }
     // its height never depends on the page count (the page size reads the space left: that would loop)
     in property <bool> collapse;  // the tab has no list
-    height: root.collapse ? 0px : root.under-fab ? 72px : 48px;
+    height: root.collapse ? 0px : !root.under-fab ? 48px : Metrics.short ? 56px : 72px;
     visible: root.needed && !root.collapse;
     // no layout in here: the text changes with the page size, and a layout would feed it back into the room the size is computed from
     property <length> text-w: root.under-fab ? 96px : 180px;
     property <length> x0: root.under-fab ? 16px : (root.width - (48px + 8px + root.text-w + 8px + 48px)) / 2;
-    property <length> row-y: root.under-fab ? root.height - 40px - 16px : (root.height - 40px) / 2;
+    property <length> row-y: root.under-fab && !Metrics.short ? root.height - 40px - 16px : (root.height - 40px) / 2;
     TonalButton { x: root.x0; y: root.row-y; width: 48px; height: 40px; text: "‹"; accessible-label: "Previous page"; enabled: root.page > 0; clicked => { root.page = root.page - 1; } }
     MaterialText {
         x: root.x0 + 56px;

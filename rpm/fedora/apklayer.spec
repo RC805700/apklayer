@@ -1,4 +1,4 @@
-# The apklayer RPM for Fedora (43, 44, 45; x86_64, aarch64; docs/RELEASES.md "The Fedora RPMs"): the deb's model (debian/rules) on Fedora's
+# The apklayer RPM for Fedora (44, 45, Rawhide; x86_64, aarch64; docs/RELEASES.md "The Fedora RPMs"): the deb's model (debian/rules) on Fedora's
 # toolchain and libraries. Kept apart from Sailfish OS's spec (rpm/apklayer.spec) so the two show their differences side by side
 # (`diff rpm/apklayer.spec rpm/fedora/apklayer.spec`). The Meson build and install with prefix /usr and without the Android half, which the
 # per-user runtime bundle brings (`apklayer setup`). tools/release/fedora-rpm.sh builds it in a Fedora container with --define 'apklayer_version X'
@@ -23,7 +23,6 @@ BuildRequires:  systemd-rpm-macros
 BuildRequires:  pkgconfig(wayland-client)
 BuildRequires:  pkgconfig(wayland-cursor)
 BuildRequires:  pkgconfig(wayland-protocols)
-BuildRequires:  pkgconfig(xcb-xfixes)
 BuildRequires:  pkgconfig(xkbcommon)
 BuildRequires:  pkgconfig(cairo)
 BuildRequires:  pkgconfig(libpng)

@@ -32,7 +32,7 @@ perm=$("$cli" permissions "$pkg" 2>/dev/null | awk -F'\t' '$2 == "dangerous" { p
 if [ -n "$perm" ]; then
     name=${perm% *} was=${perm#* } title=${name##*.}
     title="$(echo "${title:0:1}" | tr a-z A-Z)$(echo "${title:1}" | tr A-Z a-z | tr _ ' ')"
-    "$m" --screenshot "$shots/ui-3d-permission.png" --size 1100x1600 --scroll 1500 --app "$pkg" --click "Allow $title" --wait-refresh 1
+    "$m" --screenshot "$shots/ui-3d-permission.png" --size 1100x1600 --app "$pkg" --click Perms --click "Allow $title" --wait-refresh 1
     now=$("$cli" permissions "$pkg" | awk -F'\t' -v n="$name" '$1 == n { print $3 }')
     [ "$now" != "$was" ] || { echo "FAIL the Permissions switch did not change $name (still $was)"; exit 1; }
     echo "ok   the app detail's permission switch changed $name ($was -> $now)"
@@ -46,16 +46,26 @@ expect=()
 "$m" --screenshot "$shots/ui-5-new-instance.png" --size 400x840 --page 1 --dialog instance --type "Instance name=$spare" --click Create --wait-refresh 1 "${expect[@]}"
 "$cli" instances | grep -q "^$spare	" || { echo "FAIL the new instance is not listed"; exit 1; }
 echo "ok   instance created through its dialog (and the binder setup offered when its devices are missing)"
+# the instance's page (a click on its row): "Wipe data…" empties that instance only (the list is paged: a data home with few instances)
+data="${XDG_DATA_HOME:-$HOME/.local/share}/apklayer"
+keep="$data/$APKLAYER_INSTANCE/storage/emulated/0/wipe-keep" gone="$data/$spare/storage/emulated/0/wipe-gone"
+touch "$keep" "$gone"
+mkdir -p "$data/$spare/app-data/x/read-only" && touch "$data/$spare/app-data/x/read-only/f" && chmod 555 "$data/$spare/app-data/x/read-only"
+"$m" --screenshot "$shots/ui-5b-wipe.png" --size 400x1200 --page 1 --click "$spare" --click "Wipe data…" --click Wipe --wait-refresh 2
+[ ! -e "$gone" ] && [ ! -e "$data/$spare/app-data/x" ] && [ -e "$keep" ] || { echo "FAIL the wipe of $spare"; exit 1; }
+"$cli" instances | grep -q "^$spare	" || { echo "FAIL the wiped instance is gone from the list"; exit 1; }
+rm -f "$keep"
+echo "ok   an instance's data wiped from its page, the other instance's stays"
 "$cli" instance remove "$spare" >/dev/null
 # the Hardware page lists a card per domain (only what is on screen is found: the later ones after --scroll) and a domain whose host has no device says so
-"$m" --screenshot "$shots/ui-6-domains.png" --size 1100x900 --page 4 --expect "Apply sensors" --expect "Apply gnss"
-"$m" --screenshot "$shots/ui-6-domains2.png" --size 1100x900 --page 4 --scroll 1300 --expect "Apply audio" --expect "Apply graphics" --expect "Apply media"
+"$m" --screenshot "$shots/ui-6-domains.png" --size 1100x2600 --page 4 --expect "Apply sensors" --expect "Apply gnss"
+"$m" --screenshot "$shots/ui-6-domains2.png" --size 1100x2600 --page 4 --expect "Apply audio" --expect "Apply graphics" --expect "Apply media"
 if [ "$("$cli" providers | awk -F'\t' '$1 == "default" && $2 == "sensors" { print $3 }')" = "(none: off)" ]; then
     "$m" --screenshot "$shots/ui-6-nodevice.png" --size 1100x900 --page 4 --expect "Automatic: off"
 fi
 echo "ok   the Hardware page lists its providers (and says 'Automatic: off' for sensors where the host has none)"
 "$cli" providers set sensors fake >/dev/null  # the Hardware page: a backend's option typed in, Apply (the card must be in view: 900 px)
-"$m" --screenshot "$shots/ui-6-hardware.png" --size 1100x900 --page 4 --type "sensors accel=1,2,3" --click "Apply sensors" --wait-refresh 1
+"$m" --screenshot "$shots/ui-6-hardware.png" --size 1100x2600 --page 4 --type "sensors accel=1,2,3" --click "Apply sensors" --wait-refresh 1
 "$cli" providers | grep -q "^sensors	apklayer	fake	accel=1,2,3$" || { echo "FAIL the Hardware page did not set the sensors option"; exit 1; }
 "$cli" providers unset sensors >/dev/null
 echo "ok   a provider option set through the Hardware page"
@@ -71,7 +81,7 @@ if [ -z "${APKLAYER_BINDER:-}" ]; then  # the Hardware page's binder switch (the
     echo "ok   the binder chosen through the Hardware page (and the kernel's setup command shown when its devices are missing)"
 fi
 # the Properties page's navigation-bar row (navbar auto|on|off): "On" is stored in the instance's settings
-"$m" --screenshot "$shots/ui-10-navbar.png" --size 1100x900 --page 2 --click On --wait-refresh 1
+"$m" --screenshot "$shots/ui-10-navbar.png" --size 1100x900 --page 2 --click Window --click On --wait-refresh 1
 "$cli" settings | grep -qx "navbar	on" || { echo "FAIL the navigation bar row did not set navbar on"; exit 1; }
 "$cli" settings set navbar auto >/dev/null
 echo "ok   the navigation bar setting through the Properties page"

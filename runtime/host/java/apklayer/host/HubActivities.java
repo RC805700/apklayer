@@ -33,17 +33,18 @@ final class HubActivities {
 
     /** Whether start would find an activity for the intent (the caller's startActivity throws ActivityNotFoundException otherwise). */
     boolean resolvable(HubDirectory.Peer caller, Intent intent) {
-        return intent.hasExtra(HubInstaller.CONFIRM) || packages.activity(intent, caller.name()) != null;
+        return intent.hasExtra(HubInstaller.CONFIRM) || HubInstaller.confirmsSession(intent) || packages.activity(intent, caller.name()) != null;
     }
 
     /** False when no activity can handle the intent. */
     boolean start(HubDirectory.Peer caller, Intent intent, ResultReceiver resultTo) {
-        if (directory.installer().confirm(caller, intent)) return true;  // a confirmation the installer starts (or sends as its PendingIntent) is the hub's own
+        if (directory.installer().confirm(caller, intent, resultTo)) return true;  // a confirmation the installer starts (or sends as its PendingIntent) is the hub's own
         ActivityInfo info = packages.activity(intent, caller.name());
         if (info == null) return false;
         if (blocked(caller, info)) return true;  // answered with the "not available while driving" screen
         providers.grantFromIntent(caller, intent, info.packageName);
-        Intent resolved = new Intent(intent).setComponent(new ComponentName(info.packageName, info.name));
+        Intent resolved = new Intent(intent).setComponent(new ComponentName(info.packageName, info.name))
+                .putExtra(HubActivityClient.LAUNCHED_FROM, caller.name());  // always the hub's word, never the sender's
         String key = HubDirectory.key(info.packageName, HostProcessName.of(info));  // android:process: a window process of its own
         HubDirectory.Peer target = directory.windowPeer(key);
         if (target != null) {
@@ -63,7 +64,7 @@ final class HubActivities {
         HubHostSettings settings = directory.hostSettings;
         if (settings == null || !settings.blocking() || caller.name().equals("android") || (info.metaData != null && info.metaData.getBoolean("distractionOptimized"))) return false;
         System.out.println("[apklayer-hub] driving: " + caller.name() + " cannot start " + info.packageName + "/" + info.name);
-        Thread dialog = new Thread(() -> HubInstallDialog.ask("Not available while driving", "This screen is not designed for use while driving.", "OK", "Close"), "hub-driving-block");
+        Thread dialog = new Thread(() -> HubInstallDialog.forApp(caller.name(), () -> HubInstallDialog.ask("Not available while driving", "This screen is not designed for use while driving.", "OK", "Close")), "hub-driving-block");
         dialog.setDaemon(true);
         dialog.start();
         return true;

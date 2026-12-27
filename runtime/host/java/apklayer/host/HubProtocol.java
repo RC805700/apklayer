@@ -51,6 +51,9 @@ final class HubProtocol {
     static final int AUDIO_ACTIVITY = 67;  // {on}: the caller's process has a player or recorder started (PlayerBase's trackPlayer/playerEvent for AudioService; HubCallAudio.activity)
     static final int ISOLATED_OWNER = 66;  // {isolated uid} -> the package of the process that runs as it, null for none (getPackagesForUid, getNameForUid)
     static final int TOAST_SLOT = 99;  // {duration ms}: returns when the caller's toast may go on screen (one at a time over the instance, in call order: HubDirectory.toastSlot)
+    static final int DATA_SIZES = 78;  // {packages} -> {bytes, cache bytes} of each one's data directory, which a sandboxed caller does not see
+    static final int RAISE_APP = 77;  // {package}: its window comes forward (a screen it opened in another app closed)
+    static final int PACKAGE_OP = 76;  // {op, package, observer}: force-stop, clear-data or clear-cache of a package (HubInstaller.packageOp)
     static final int NOTIFICATION_SETTINGS = 65;  // {} -> the app's notification settings page, shown by the hub; returns when the person closed it (HubPermissionPrompt.notificationSettings)
     static final int CANCEL_CREDENTIAL = 63;  // {} -> the caller's open credential question closes (BiometricPrompt's CancellationSignal; HubLockScreen.cancel)
     static final int RESTART_ON_DEATH = 62;  // {intent}: the caller's window process is ending; the hub starts that activity in a new one once the app shows no other window (HubActivities)
@@ -62,7 +65,8 @@ final class HubProtocol {
             ENDPOINT_VOLUME = 14,  // {VolumeInfo in its new state, old state}: a removable drive came or went (HubVolumes, ShadowHostStorageManager.changed)
             ENDPOINT_STATUS = 15,  // {} -> what keeps this process (HubTrim's bits); not a use of it (ShadowHostRealBinder)
             ENDPOINT_END = 16,  // a component host bound only among unneeded processes: it ends (HubTrim)
-            ENDPOINT_UI = 17;  // {arguments, fd} -> the text answer written to fd: `apklayer ui` (HostUiAutomation) in the window process; the CLI reaches the hub through its dump (HubDirectory.dump)
+            ENDPOINT_UI = 17,  // {arguments, fd} -> the text answer written to fd: `apklayer ui` (HostUiAutomation) in the window process; the CLI reaches the hub through its dump (HubDirectory.dump)
+            ENDPOINT_RAISE = 18;  // {} -> the window comes forward
     private HubProtocol() {}
     static <T> T call(IBinder target, String descriptor, int code, Consumer<Parcel> write, Function<Parcel, T> read) {
         Parcel request = Parcel.obtain(), reply = Parcel.obtain();

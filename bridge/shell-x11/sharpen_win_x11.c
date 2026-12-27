@@ -88,7 +88,7 @@ static void kept_close(struct kept *k)
 static void give_back(struct window *w, int buf, const char *why)
 {
     if (debug_on()) fprintf(stderr, "[shell] render filter: release buffer %d (%s)\n", buf, why);
-    send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, buf }, 2);
+    window_dmabuf_release(w, buf);
 }
 
 static void job_post(struct swin *sw, int buf, int nocap, int ow, int oh, float sh);
@@ -96,7 +96,7 @@ static void job_post(struct swin *sw, int buf, int nocap, int ow, int oh, float 
 /* 1: a bw x bh buffer is the window's own picture, nothing to resample (ow x oh: the window's pixels). The app sizes its buffers as content size x scale
  * percent, truncated (vdisplay, AppHost); the compositor rounds content size x 120ths / 120: at 125, 150, 175 or 225 % an odd size is a pixel apart, which
  * sent every frame of such a window through the whole pass for a 1 px stretch (850x391 @225%: 1912x879 -> 1913x880). A rounded percent (117 %) is more. */
-static int own_pixels(const struct window *w, int bw, int bh, int ow, int oh)
+int sharpen_win_own_pixels(const struct window *w, int bw, int bh, int ow, int oh)
 {
     int lw = w->cfg_w > 0 ? w->cfg_w : w->w, lh = w->cfg_h > 0 ? w->cfg_h : w->h, s = window_scale(w);
     return (abs(bw - ow) <= 1 && abs(bh - oh) <= 1) || (bw == lw * s / 100 && bh == lh * s / 100);
@@ -415,7 +415,7 @@ int sharpen_win_timeout(void)
     for (int i = 0; i < MAX_WINDOWS; i++)
         if (windows[i].client && windows[i].sharp && ((struct swin *)windows[i].sharp)->wstate != 0 && wake_fd < 0) return 2;  /* a render thread job is in flight: look again soon (with the eventfd it wakes the loop itself) */
     for (int i = 0; i < MAX_WINDOWS; i++)
-        if (windows[i].client && ((windows[i].sharp && ((struct swin *)windows[i].sharp)->fence_fd >= 0) || fgwin_busy(&windows[i]))) return 1000;  /* the fence wakes the loop; this is the hung-GPU watchdog (FSR and framegen) */
+        if (windows[i].client && ((windows[i].sharp && ((struct swin *)windows[i].sharp)->fence_fd >= 0) || fgwin_timeout(&windows[i]) >= 0)) return 1000;  /* the fence wakes the loop; this is the hung-GPU watchdog (FSR and framegen) */
     for (int i = 0; i < MAX_WINDOWS; i++)
         if (windows[i].client && windows[i].sharp && (((struct swin *)windows[i].sharp)->state == S_PREPARING || ((struct swin *)windows[i].sharp)->pending >= 0)) return 25;
     return -1;
@@ -488,14 +488,14 @@ int sharpen_win_show(struct window *w, int buf)
         int lw = w->cfg_w > 0 ? w->cfg_w : w->w, lh = w->cfg_h > 0 ? w->cfg_h : w->h, ow, oh;
         window_output_px(w, lw, lh, &ow, &oh);
         /* frame generation needs the pass's GLES instance also where nothing is resampled (the app's own pixels, or the filter off; apklayer patch) */
-        if (ow > 0 && oh > 0 && (!own_pixels(w, sw->kept[buf].w, sw->kept[buf].h, ow, oh) || fgwin_want(w))) prepare_start(sw, buf);
+        if (ow > 0 && oh > 0 && (!sharpen_win_own_pixels(w, sw->kept[buf].w, sw->kept[buf].h, ow, oh) || fgwin_want(w))) prepare_start(sw, buf);
     }
     if (w->filter && sw && sw->state == S_PREPARING && !w->turn && w->plain_buf >= 0 && buf >= 0 && buf < DBUF_MAX && sw->kept[buf].valid) {
         /* the helper is still starting the pass and the window already shows something: only the newest frame waits (the others go back at once), so the
          * compositor never holds a pile of the app's buffers (the sink wedges at seven acquired). It is drawn through the pass when that is ready. */
         int lw = w->cfg_w > 0 ? w->cfg_w : w->w, lh = w->cfg_h > 0 ? w->cfg_h : w->h, ow, oh;
         window_output_px(w, lw, lh, &ow, &oh);
-        if (ow > 0 && oh > 0 && !own_pixels(w, sw->kept[buf].w, sw->kept[buf].h, ow, oh)) {
+        if (ow > 0 && oh > 0 && !sharpen_win_own_pixels(w, sw->kept[buf].w, sw->kept[buf].h, ow, oh)) {
             if (sw->pending >= 0 && sw->pending != buf) give_back(w, sw->pending, "replaced while the pass starts");
             sw->pending = buf;
             return 1;
@@ -508,7 +508,7 @@ int sharpen_win_show(struct window *w, int buf)
     }
     int lw = w->cfg_w > 0 ? w->cfg_w : w->w, lh = w->cfg_h > 0 ? w->cfg_h : w->h, ow, oh;
     window_output_px(w, lw, lh, &ow, &oh);
-    if (ow <= 0 || oh <= 0 || own_pixels(w, sw->w[buf], sw->h[buf], ow, oh)) return 0;  /* the window's own pixels: nothing to resample */
+    if (ow <= 0 || oh <= 0 || sharpen_win_own_pixels(w, sw->w[buf], sw->h[buf], ow, oh)) return 0;  /* the window's own pixels: nothing to resample */
     if (fgwin_upscales(w) && sw->w[buf] <= ow && sw->h[buf] <= oh) return 0;  /* frame generation at the game's size, the filter after it on each picture (framegen.c) */
     if (sharpen_gave_up(sw->s, ow, oh) && !(sw->wstarted && sw->wstate != 0)) return 0;  /* no output buffer at this size or over the time budget: shown as it is, no job, no capture */
     int slot = -1, fresh = 0;
@@ -526,7 +526,6 @@ int sharpen_win_show(struct window *w, int buf)
         return 1;
     }
     sharpen_set_neural(sw->s, w->neural);
-    sharpen_set_fast(sw->s, w->fast);
     static int async = -1;  /* APKLAYER_SHARPEN_ASYNC=0: wait for the GPU on this thread as before (a test knob) */
     if (async < 0) { const char *e = getenv("APKLAYER_SHARPEN_ASYNC"); async = !(e && !strcmp(e, "0")); }
     int fence = -1;
@@ -552,6 +551,15 @@ int sharpen_win_show(struct window *w, int buf)
 }
 
 void sharpen_win_new_frame(struct window *w, int buf) { (void)w; (void)buf; }
+void sharpen_win_ahead(int neural) { (void)neural; }
+
+/* X11 has no wl_buffers to drop; output slots are DRI3 pixmaps released by Present. */
+void sharpen_win_trim(struct window *w) { (void)w; }
+int sharpen_win_busy(const struct window *w)
+{
+    const struct swin *sw = w->sharp;
+    return sw && sw->fence_fd >= 0;
+}
 
 void sharpen_win_forget(struct window *w, int buf)
 {
@@ -585,6 +593,10 @@ int sharpen_win_timeout(void) { return -1; }
 int sharpen_win_fd(void) { return -1; }
 int sharpen_win_show(struct window *w, int buf) { (void)w; (void)buf; return 0; }
 void sharpen_win_new_frame(struct window *w, int buf) { (void)w; (void)buf; }
+void sharpen_win_ahead(int neural) { (void)neural; }
+int sharpen_win_own_pixels(const struct window *w, int bw, int bh, int ow, int oh) { (void)w; (void)bw; (void)bh; (void)ow; (void)oh; return 1; }
+void sharpen_win_trim(struct window *w) { (void)w; }
+int sharpen_win_busy(const struct window *w) { (void)w; return 0; }
 void sharpen_win_forget(struct window *w, int buf) { (void)w; (void)buf; }
 void sharpen_win_destroy(struct window *w) { (void)w; }
 struct sharpen *sharpen_win_ready(struct window *w, int a, int b) { (void)w; (void)a; (void)b; return 0; }

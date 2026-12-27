@@ -37,7 +37,7 @@ static struct { int fd; struct source_clip *src; const char *data; size_t len, o
 
 /* The drag over one of our windows, until it leaves or drops (then the offer is incoming.offer). shortcut: a source that never writes keeps selection
  * updates waiting until the next drag; a timeout if that is ever seen */
-static struct { struct wl_data_offer *offer; struct window *w; int x, y; } drag;
+static struct { struct wl_data_offer *offer; struct window *w; int x, y, over; const char *mime; } drag;
 
 struct offer_info { const char *text; char *html, *image; int uris; };  /* user data of every wl_data_offer: what it offers (the mime names to ask for) */
 
@@ -150,7 +150,20 @@ static int start_stage(int st)
 
 void clipboard_push(struct window *w)
 {
-    if (!w || !cur_offer || incoming.drop) return;  /* a drop is being read: pushed after it */
+    if (!w || incoming.drop) return;  /* a drop is being read: pushed after it */
+    static char hub[MAX_CLIP];
+    size_t hl = lomiri_clip_text(hub, sizeof hub);
+    if (hl) {  /* copied in a Lomiri app: newer than any selection Mir still has */
+        struct client *c = W_TARGET(w);
+        cancel_read();
+        if (c->fd >= 0 && (!c->last_clipboard || c->last_clipboard_len != hl || memcmp(c->last_clipboard, hub, hl))) {
+            send_bytes(c, MSG_CLIPBOARD, hub, hl);
+            remember(c, hub, hl);
+            c->last_rich_sig = 0;
+        }
+        return;
+    }
+    if (!cur_offer) return;
     struct offer_info *info = wl_data_offer_get_user_data(cur_offer);
     if (!info || !(info->text || info->html || info->image || info->uris)) return;
     cancel_read();
@@ -327,15 +340,31 @@ static void dd_selection(void *d, struct wl_data_device *dev, struct wl_data_off
     if (o && keyboard_focus) clipboard_push(keyboard_focus);
 }
 
+static void drag_send(int over)  /* hover feedback: the app's DragEvent STARTED / LOCATION / ENDED while the pointer is over its window */
+{
+    if ((!over && !drag.over) || !drag.w || !drag.w->client) return;
+    drag.over = over;
+    char body[16 + 256];
+    int32_t head[4] = { W_ID(drag.w), over, drag.x, drag.y };
+    size_t n = strnlen(drag.mime ? drag.mime : "", sizeof body - 16);
+    memcpy(body, head, 16);
+    if (n) memcpy(body + 16, drag.mime, n);
+    send_bytes(W_TARGET(drag.w), MSG_DRAG, body, 16 + n);
+}
 static void drag_over(wl_fixed_t x, wl_fixed_t y)  /* as send_input: the app's pixels */
 {
     int a = wl_fixed_to_int(x), b = wl_fixed_to_int(y);
     window_to_app(drag.w, &a, &b);
-    drag.x = window_px(drag.w, a);
-    drag.y = window_px(drag.w, b);
+    b = window_px(drag.w, b);
+    a = window_px(drag.w, a);
+    if (drag.over && a == drag.x && b == drag.y) return;
+    drag.x = a;
+    drag.y = b;
+    drag_send(1);
 }
 static void drag_end(void)
 {
+    drag_send(0);
     if (drag.offer) { offer_free(drag.offer); wl_data_offer_destroy(drag.offer); }
     drag.offer = NULL;
 }
@@ -346,6 +375,7 @@ static void dd_enter(void *d, struct wl_data_device *dev, uint32_t serial, struc
     drag_end();
     if (incoming.drop) cancel_read();  /* the last drop's source never finished writing */
     drag.offer = o;
+    drag.over = 0;
     drag.w = s ? window_for_surface(s) : NULL;
     if (!o) return;
     struct offer_info *info = wl_data_offer_get_user_data(o);
@@ -356,6 +386,7 @@ static void dd_enter(void *d, struct wl_data_device *dev, uint32_t serial, struc
         uint32_t act = mime ? WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY : WL_DATA_DEVICE_MANAGER_DND_ACTION_NONE;
         wl_data_offer_set_actions(o, act, act);
     }
+    drag.mime = mime;
     if (!mime) drag.w = NULL;
     else drag_over(x, y);
     if (debug_input) fprintf(stderr, "[shell] dnd enter %s\n", mime ? mime : "refused");
@@ -367,6 +398,7 @@ static void dd_drop(void *d, struct wl_data_device *dev)
 {
     (void)d; (void)dev;
     if (!drag.offer || !drag.w || !drag.w->client) return;  /* leave destroys the offer */
+    drag_send(0);  /* the drop is its own sequence, sent once the data is read */
     cancel_read();
     drop_files();
     incoming.offer = drag.offer;
@@ -406,11 +438,6 @@ static const char *source_data(struct source_clip *src, const char *mime, size_t
     else if (src->img && !strcmp(mime, src->img_mime)) { data = src->img; *len = src->ilen; }
     return data && *len ? data : NULL;
 }
-const char *clipboard_source_data(const char *mime, size_t *len)  /* xclip.c: our current selection, for X requests */
-{
-    return our_source ? source_data(wl_data_source_get_user_data(our_source), mime, len) : NULL;
-}
-
 static void src_target(void *d, struct wl_data_source *s, const char *m) { (void)d; (void)s; (void)m; }
 static void src_send(void *d, struct wl_data_source *s, const char *mime, int32_t fd)
 {
@@ -440,14 +467,23 @@ static void src_cancelled(void *d, struct wl_data_source *s)
 {
     (void)d;
     if (s == our_source) our_source = NULL;
+    else dragicon_done();  /* a cancelled drag */
     source_destroy(s);
 }
 static void src_dnd_drop(void *d, struct wl_data_source *s) { (void)d; (void)s; }
-static void src_dnd_finished(void *d, struct wl_data_source *s) { (void)d; (void)s; }
+static void src_dnd_finished(void *d, struct wl_data_source *s) { (void)d; dragicon_done(); source_destroy(s); }  /* drags only: a selection's source never gets it */
 static void src_action(void *d, struct wl_data_source *s, uint32_t a) { (void)d; (void)s; (void)a; }
 static const struct wl_data_source_listener src_listener = {
     .target = src_target, .send = src_send, .cancelled = src_cancelled,
     .dnd_drop_performed = src_dnd_drop, .dnd_finished = src_dnd_finished, .action = src_action };
+
+static struct wl_surface *drag_from;  /* set while the publish below is a drag, not a copy */
+void clipboard_drag_out(struct client *c, const uint8_t *p, size_t len)
+{
+    drag_from = pointer_drag_origin(c);
+    if (drag_from) clipboard_set_rich(c, p, len);
+    drag_from = NULL;
+}
 
 /* The app copied something: become the selection owner. Takes the buffers. */
 void clipboard_publish(struct client *c, char *text, size_t tlen, char *html, size_t hlen, char *img, size_t ilen, const char *img_mime, char *uris, size_t ulen, const char *files_dir)
@@ -458,8 +494,10 @@ void clipboard_publish(struct client *c, char *text, size_t tlen, char *html, si
     uint64_t sig = clip_sig(h, n);
     struct source_clip *old = our_source ? wl_data_source_get_user_data(our_source) : NULL;
     struct source_clip *src = (data_dev && data_mgr && (tlen || html || img || uris)) ? calloc(1, sizeof *src) : NULL;
-    if (html || img || uris) c->last_rich_sig = sig;  /* suppress an echo to the source JVM only */
+    if (drag_from) old = NULL;  /* a drag is no copy: the selection stays */
+    else if (html || img || uris) c->last_rich_sig = sig;  /* suppress an echo to the source JVM only */
     else { c->last_rich_sig = 0; if (tlen) remember(c, text, tlen); }
+    if (!drag_from) lomiri_clip_publish(text, tlen, html, n[1], img, n[2], img_mime);
     if (!src || (old && old->sig == sig)) {
         free(src); free(text); free(html); free(img); free(uris);
         if (files_dir) clip_rmdir(files_dir);
@@ -479,10 +517,18 @@ void clipboard_publish(struct client *c, char *text, size_t tlen, char *html, si
     if (html) wl_data_source_offer(s, "text/html");
     if (img) wl_data_source_offer(s, src->img_mime);
     if (uris) wl_data_source_offer(s, "text/uri-list");
-    wl_data_device_set_selection(data_dev, s, xclip_serial(last_input_serial));
+    if (drag_from) {  /* destroyed when the compositor says finished or cancelled */
+        if (wl_data_source_get_version(s) >= WL_DATA_SOURCE_SET_ACTIONS_SINCE_VERSION) wl_data_source_set_actions(s, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+        int scale = pointer_drag_scale();
+        wl_data_device_start_drag(data_dev, s, drag_from, dragicon_surface(), last_input_serial);
+        dragicon_show(scale);
+        pointer_drag_taken();
+        if (debug_input) fprintf(stderr, "[shell] drag from app (%zu bytes text)\n", tlen);
+        return;
+    }
+    wl_data_device_set_selection(data_dev, s, last_input_serial);
     if (our_source) source_destroy(our_source);
     our_source = s;
-    xclip_own(c);
     if (debug_input) fprintf(stderr, "[shell] clipboard set from app (%zu bytes text, %zu html, %zu image)\n", tlen, src->hlen, src->ilen);
 }
 

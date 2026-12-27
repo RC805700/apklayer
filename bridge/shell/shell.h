@@ -10,7 +10,7 @@
  * handed to the compositor without copying. A buffer goes back to the app on wl_buffer.release.
  *
  * Wire format: little-endian {u32 type, u32 payload_len, payload}.
- *   app -> shell   1 HELLO          {i32 pid} utf8 package
+ *   app -> shell   1 HELLO          {i32 pid} utf8 package [\0 requesting package for hub dialogs]
  *                  2 WINDOW_CREATE  {i32 id, i32 w, i32 h} utf8 "shm-path\0title"
  *                  3 FRAME          {i32 id, i32 buf, i32 x, i32 y, i32 w, i32 h}  (damage rect)
  *                  4 WINDOW_DESTROY {i32 id}
@@ -61,8 +61,9 @@
  *                                    (160 * scale on a desktop, the handheld's physical density bucket: mobile.c); navigation bar: the
  *                                    bottom inset the shell's navigation bar covers in mobile style (navbar.c), 0 without one; keyboard:
  *                                    the app pixels the host's on-screen keyboard covers at the bottom (maliit.c), the app's IME inset
- *   app -> shell  15 WINDOW_MODE    {i32 id, i32 mode[, i32 navbar]}: 0 auto, 1 desktop (floating, title bar), 2 mobile (maximized, navigation bar);
+ *   app -> shell  15 WINDOW_MODE    {i32 id, i32 mode[, i32 navbar[, i32 open]]}: 0 auto, 1 desktop (floating, title bar), 2 mobile (maximized, navigation bar);
  *                                   navbar: 0 auto, 1 on, 2 off: the navigation bar on a desktop window (auto: where the compositor draws the title bar);
+ *                                   open: 0 normal, 1 maximized, 2 fullscreen: how windows created after it open;
  *                                   sent before WINDOW_CREATE it sets the new window's style, later it switches it (mobile.c)
  *                 16 NAVBAR         {i32 id, i32 visible}: the app shows or hides the navigation bar (immersive mode)
  *                 18 FULLSCREEN     {i32 id, i32 on}: the app hides (1) or shows (0) the status bar, Android's fullscreen: the shell asks the
@@ -111,7 +112,7 @@ enum { MSG_HELLO = 1, MSG_WINDOW_CREATE, MSG_FRAME, MSG_WINDOW_DESTROY,
 #define MSG_TEST_INPUT 11    /* test -> shell (testinput.c) */
 #define MSG_TEST_DONE 115    /* shell -> test: {i32 result} */
 #define MSG_DECOR_DARK 13    /* app -> shell: {own window id, 1 light | 2 dark}: the instance's colour scheme (its host settings), for the title bar */
-#define MSG_WINDOW_MODE 15   /* app -> shell: {own window id, WM_*[, NB_*]} (mobile.c) */
+#define MSG_WINDOW_MODE 15   /* app -> shell: {own window id, WM_*[, NB_*[, WO_*]]} (mobile.c) */
 #define MSG_NAVBAR 16        /* app -> shell: {own window id, visible}: the app's navigation bar visibility (immersive mode) */
 #define MSG_FULLSCREEN 18    /* app -> shell: {own window id, on}: the app went fullscreen or left it (mobile.c) */
 #define MSG_NAVBAR_LAYER 17  /* app -> shell: {own window id}: the window's owner composes the navigation bar (mobile.c) */
@@ -121,11 +122,13 @@ enum { MSG_HELLO = 1, MSG_WINDOW_CREATE, MSG_FRAME, MSG_WINDOW_DESTROY,
 #define MSG_PAD_DEVICE 119    /* shell -> app: {i32 dev, i32 added (0: removed, nothing follows), vendor, product, version, naxes, has rumble, {code, min, max, flat, value}[naxes]} utf8 name (gamepad.c) */
 #define MSG_PAD_EVENT 120     /* shell -> app: {i32 dev, {i32 evdev type, code, value}*}: EV_KEY, EV_ABS and SYN_REPORT of a gamepad, to the focused window's app */
 #define MSG_DROP 131          /* shell -> app: {i32 id, x, y px} + the body of 130: a drag and drop from the desktop was dropped on the window (clipboard.c) */
+#define MSG_DRAG 132          /* shell -> app: {i32 id, over, x, y px} utf8 mime type: a drag from the desktop is over the window (over 0: it left or dropped) */
 #define MSG_POINTER_CAPTURE 20 /* app -> shell: {own window id, on}: View.requestPointerCapture (pointerlock.c) */
 #define MSG_MOUSE 121         /* shell -> app: {id, MOUSE_*, a, b, x, y}: motion: a, b = captured deltas * 100; button: a = evdev code, b = pressed, x, y px */
 enum { MOUSE_MOTION = 0, MOUSE_BUTTON = 1, MOUSE_CAPTURE_LOST = 2 /* no capture on this compositor */ };
 #define MSG_PAD_RUMBLE 19     /* app -> shell: {i32 dev, strong 0..65535, weak 0..65535, ms (0: stop)} */
 enum { WM_AUTO = 0, WM_DESKTOP = 1, WM_MOBILE = 2 };
+enum { WO_NORMAL = 0, WO_MAXIMIZED = 1, WO_FULLSCREEN = 2, WO_AUTO = 3 };  /* how a window opens (setting window-open); auto: window_open_state */
 enum { NB_AUTO = 0, NB_ON = 1, NB_OFF = 2 };  /* the navbar setting: a desktop window gets the navigation bar when the compositor draws its title bar (auto), always, never */
 #define KEYMETA_NAVBAR 0x40000000  /* MSG_KEY meta bit: the Back key is a navigation bar press (the host gives a haptic tick) */
 #define MSG_GAMEMODE 22      /* `apklayer run|gamemode` -> shell: {i32 on}: windows are (not) fullscreen from now on, the running ones too (window.c) */
@@ -139,7 +142,10 @@ enum { TEST_FOCUS, TEST_KEY, TEST_POINTER, TEST_TOUCH, TEST_TEXT, TEST_RESIZE, T
 #define MSG_TEXT_INPUT 6
 /* app -> shell uses type 5 for MSG_CLIPBOARD_SET (text); shell -> app 109 pushes the selection */
 #define MSG_CLIPBOARD_SET 5
+#define MSG_PREPARE 23       /* `apklayer run` -> shell: {i32 neural}: an app with frame generation starts, prepare it now (sharpen_win_ahead) */
 #define MSG_CLIPBOARD_SET_RICH 60  /* app -> shell: text, HTML and an image by files (clipboard_rich.c) */
+#define MSG_DRAG_OUT 61         /* app -> shell: the body of 60: the app's own drag left its window with the button held, it goes on as a desktop drag */
+#define MSG_DRAG_ICON 62        /* app -> shell, before 61: {i32 w, h, hot x, hot y} + path of premultiplied RGBA pixels (dragicon.c) */
 #define MSG_CLIPBOARD_RICH 130     /* shell -> app: the same for the system selection */
 enum { EV_DOWN = 0, EV_UP = 1, EV_MOVE = 2, EV_HOVER = 3, EV_SECONDARY = 4, EV_KEY = 100 };
 #define MAX_CLIENTS 32
@@ -152,6 +158,8 @@ struct client {
     size_t pend_len, pend_cap;
     int refresh_mhz;           /* last output rate sent to this client */
     char pkg[128];
+    int foreign, known;        /* runs as another user (a sandboxed app); its HELLO named its own package */
+    char dialog_app[256];
     size_t last_clipboard_len;
     char *last_clipboard; /* per receiving JVM; focus changes must not suppress delivery */
     uint64_t last_rich_sig; /* clip_sig of the last rich clip exchanged with this JVM (echo suppression), 0 after plain text */
@@ -164,6 +172,7 @@ struct client {
     int dark;                  /* MSG_DECOR_DARK: 0 not said (the bar keeps the desktop's), 1 light, 2 dark */
     int window_mode;           /* MSG_WINDOW_MODE before its window exists: WM_* + 1 of the windows it creates or takes over, 0 = not said */
     int navbar_pref;           /* MSG_WINDOW_MODE: the instance's navbar setting for a desktop window (NB_*) */
+    int window_open;           /* MSG_WINDOW_MODE: how the windows it creates open (WO_*) */
 };
 struct window {
     struct client *client;
@@ -177,6 +186,7 @@ struct window {
     int told_scale;             /* scale last announced to the app */
     int cfg_w, cfg_h;           /* logical content size (window geometry less the title bar) the app was told, 0 = not yet */
     int pre_w, pre_h;           /* content size before an orientation request turned the window: the way back restores it exactly (fit_size rounds) */
+    int open_w, open_h;         /* the size its WINDOW_CREATE asked for: the floating size of a window opened maximized or fullscreen */
     int float_w, float_h;       /* content size before a maximize/fullscreen/tile: restored when the compositor leaves the size to us */
     int lock;                   /* the top activity's fixed orientation (MSG_WINDOW_SIZE): 1 landscape, 2 portrait, 0 none */
     int turn;                   /* mobile style: the app turned against the window, degrees (90, 270; 0 none): the display owner composes it so (geometry.c) */
@@ -185,10 +195,12 @@ struct window {
     int maximized, activated;   /* xdg toplevel states (maximized: also fullscreen) */
     int fullscreen;             /* the compositor's fullscreen state: no title bar */
     int want_fullscreen;        /* the app asked for fullscreen (MSG_FULLSCREEN) */
+    int keep_fullscreen;        /* opened fullscreen by the setting: the app does not leave it, only F11 or the desktop does */
     int test_focus;             /* test input set its activation (testinput.c): the desktop's activation changes are ignored from then on */
     int constrained;            /* maximized, fullscreen or tiled: the compositor decides the size */
     int resized, state_changed; /* what the toplevel configure changed, applied at the xdg_surface configure (geometry.c) */
     int framed;                 /* the app has presented a frame (the splash is gone) */
+    long long nudge_ms;         /* wlegl.c: the second commit of the last gralloc frame is due, 0: none */
     struct wp_viewport *viewport;            /* buffer -> logical size (any scale, fractional included) */
     struct wp_fractional_scale_v1 *fscale;
     int text_input_enabled;
@@ -238,11 +250,11 @@ struct window {
     int32_t pending_damage[4];
     struct swin *sharp;         /* the upscale pass of this window (sharpen_win.c), NULL until a frame asks for it */
     struct fgwin *fg;           /* the frame-generation scheduler of this window (framegen.c), NULL until APKLAYER_FRAMEGEN engages it */
-    int filter;                 /* the app wants the render filter (DMABUF_FRAME flags word, bit 0) */
-    int neural;                 /* ... as the neural upscaler (bit 18) */
-    int fast;                   /* ... as the one-pass SGSR 1 filter, render-filter fast (bit 19) */
+    int filter;                 /* the app wants the render filter (DMABUF_FRAME flags word, bit 0): SGSR 1 */
+    int neural;                 /* ... or the neural upscaler (bit 18) */
     int fg_said;                /* the framegen value the app's refresh rate was last told for (client.c: a change re-sends the rate, vsync.c) */
-    int framegen;               /* the app's frame-generation multiplier (DMABUF_FRAME flags bits 14-16: 0 off, else 2..4); APKLAYER_FRAMEGEN overrides it (framegen.c) */
+    int framegen;               /* the app's frame-generation multiplier (DMABUF_FRAME flags bits 14-16: 0 off, else 2, 4 or 6); APKLAYER_FRAMEGEN overrides it (framegen.c) */
+    uint32_t dbuf_held;         /* the app's buffers (bits) that came with a frame and did not go back yet (window_dmabuf_release) */
     int plain_buf;              /* the app buffer on screen as it is (dmabuf.c), -1: none: the filter shows it again once the pass is ready */
     int pending_dbuf;           /* dmabuf frame received before the first configure (committing a buffer earlier is an xdg-shell error) */
     int32_t pending_ddamage[4];
@@ -301,9 +313,12 @@ void send_bytes(struct client *c, uint32_t type, const char *data, size_t len); 
 void text_input_enable(struct window *w, int enable);  /* enable 2: show the keyboard again, 4: hide it (the field keeps it) */
 void text_input_kind(const struct window *w, uint32_t *hint, uint32_t *purpose);  /* the field's text-input-v3 content type */
 void text_input_forget_window(struct window *w);  /* textinput.c */
+int text_input_back(struct window *w);             /* textinput.c: Back closed the host keyboard (1: the app gets none) */
 void clipboard_init(void);
 extern const struct wl_touch_listener touch_listener;  /* touch.c */  /* clipboard.c */
 void clipboard_push(struct window *w);  /* clipboard.c */
+void lomiri_clip_publish(const char *text, size_t tlen, const char *html, size_t hlen, const char *img, size_t ilen, const char *img_mime);  /* lomiri_clip.c */
+size_t lomiri_clip_text(char *out, size_t cap);
 #define CLIPBOARD_FDS 9 /* one incoming transfer, up to eight outgoing readers */
 void clipboard_set(struct client *c, const char *text, size_t len);
 void clipboard_client_drop(struct client *c);
@@ -322,21 +337,24 @@ int clip_copy_in(const char *uris, size_t len, char *dir, size_t size);  /* the 
 void clip_rmdir(const char *dir);  /* a dir of the clip directory and its files (nothing outside it) */
 int clip_new_file(const char *ext, char *path, size_t size);  /* a new 0600 file in the clip directory: fd, its path in `path`; -1 */
 void clipboard_set_rich(struct client *c, const uint8_t *p, size_t len);
+void clipboard_drag_out(struct client *c, const uint8_t *p, size_t len);  /* clipboard.c */
+struct wl_surface *pointer_drag_origin(struct client *c);  /* pointer.c: c's window the left button is held on (NULL: none) */
+int pointer_drag_scale(void);  /* pointer.c: that window's buffer pixels per 100 logical ones */
+char *clip_take_file(const char *path, size_t cap, size_t *len);  /* clipboard_rich.c */
+void dragicon_set(const uint8_t *p, size_t len);  /* dragicon.c, and the rest */
+struct wl_surface *dragicon_surface(void);
+void dragicon_show(int scale);
+void dragicon_done(void);
+void pointer_drag_taken(void);  /* pointer.c: the compositor has the button from here on */
 /* clipboard.c: become the selection owner with these malloc'ed buffers (taken over; html and img may be NULL) */
 void clipboard_publish(struct client *c, char *text, size_t tlen, char *html, size_t hlen, char *img, size_t ilen, const char *img_mime, char *uris, size_t ulen, const char *files_dir);
-const char *clipboard_source_data(const char *mime, size_t *len);  /* clipboard.c: our selection's bytes for a mime, NULL if none */
-/* xclip.c: the X CLIPBOARD bridge of the nested route (APKLAYER_XCLIP=1) */
-void xclip_init(void);
-int xclip_fd(void);
-void xclip_poll(void);
-void xclip_own(struct client *c);
-uint32_t xclip_serial(uint32_t input_serial);
 void clipboard_pollfds(struct pollfd *p);
 void clipboard_dispatch(struct pollfd *p);  /* clipboard.c */
 #define MALIIT_FDS 4 /* maliit.c: its GMainContext's descriptors */
 int maliit_pollfds(struct pollfd *p);
 void maliit_dispatch(struct pollfd *p);
 void maliit_enable(struct window *w, int enable);  /* maliit.c: the host keyboard without zwp_text_input_v3 (enable 2: show it again, 4: hide it) */
+void maliit_away(struct window *w);                     /* another app is up */
 void maliit_surrounding(struct window *w, int cursor, int anchor, const char *text, size_t len);  /* the field's text around the cursor */
 void text_input_surrounding(struct window *w, int cursor, int anchor, const char *text, size_t len);  /* textinput.c: set_surrounding_text */
 void text_input_cursor(struct window *w, int x, int top, int bottom);  /* textinput.c: set_cursor_rectangle */
@@ -381,6 +399,8 @@ void window_frame(struct window *w, int buf, const int32_t *damage);  /* window.
 void client_vsync_request(struct client *c, int id); /* vsync.c */
 void client_vsync_forget(struct client *c);
 void vsync_source_changed(void);
+int refresh_cap_mhz(void);  /* 60000 when the screen shows less than its mode says (vsync.c), else 0 */
+void vsync_buffer_commit(struct window *w);
 int vsync_timeout(void);  /* vsync.c: the main loop's wait for requests the compositor leaves unanswered */
 void vsync_due(void);
 void display_refresh_changed(void);
@@ -391,6 +411,8 @@ extern int dmabuf_linear_n;
 #define DMABUF_MODS_MAX 64
 extern uint64_t dmabuf_xrgb_mods[DMABUF_MODS_MAX]; /* the modifiers it takes for XRGB8888 (feedback.c) */
 extern int dmabuf_xrgb_n;
+extern dev_t dmabuf_main_device;   /* the compositor's GPU (feedback.c), when dmabuf_have_main_device */
+extern int dmabuf_have_main_device;
 void dmabuf_bind(struct wl_registry *r, uint32_t name, uint32_t ver);  /* feedback.c */
 #define DMABUF_PAIRS_MAX 256
 struct dmabuf_pair { uint32_t format; uint64_t modifier; };
@@ -400,12 +422,12 @@ int dmabuf_tracked_format(uint32_t fmt);  /* one of the 8888 formats whose pairs
 int dmabuf_compositor_lists(uint32_t fmt, uint64_t mod);
 int print_compositor_modifiers(void);  /* feedback.c: those pairs (APKLAYER_SHELL_QUERY=modifiers on --compositor-gpu) */
 int print_compositor_gpu(void);  /* feedback.c: the compositor's main device (--compositor-gpu) */
-int print_compositor_devtype(void);  /* feedback.c: the GPUs' kind, integrated|discrete|other (APKLAYER_SHELL_QUERY=devtype on --compositor-gpu) */
 void window_request_size(struct window *w, int lw, int lh);
 void window_attach_input(struct client *c, int own_id, const char *title);  /* window.c */
 void window_drop_proxy(struct client *c);  /* window.c */
 void window_dmabuf_show(struct window *w, int buf, const int32_t *damage);
 void window_dmabuf_attach(struct window *w, int buf, const int32_t *damage);  /* dmabuf.c: without the render filter */
+void window_dmabuf_release(struct window *w, int buf);  /* dmabuf.c: DMABUF_RELEASE, once a frame */
 void window_dmabuf_frame(struct window *w, const int32_t *m, const int *fds, int nfds);  /* dmabuf.c */
 void wlshell_create(struct window *w, const char *label, const char *app_id);  /* wlshell.c */
 void wlshell_first_configure(struct window *w);
@@ -421,11 +443,15 @@ static inline void surface_damage(struct wl_surface *s, int32_t x, int32_t y, in
 }
 void wlegl_bind(struct wl_registry *r, uint32_t name, uint32_t ver);  /* wlegl.c: libhybris's android_wlegl (Halium compositors) */
 void window_gralloc_frame(struct window *w, const int32_t *m, uint32_t len, const int *fds, int nfds);  /* wlegl.c */
+int wlegl_nudge_timeout(void);  /* wlegl.c: ms until a still window's last frame is committed again, -1: none */
+void wlegl_nudge_due(void);
 void window_dmabuf_destroy(struct window *w);  /* dmabuf.c */
 void sharpen_win_import(struct window *w, int buf, const int32_t *m, const int *fds, int nfds);  /* sharpen_win.c */
 int sharpen_win_show(struct window *w, int buf);
 void sharpen_win_new_frame(struct window *w, int buf);
 void sharpen_win_poll(void);     /* the main loop: a helper may have prepared the pass */
+int sharpen_stand_main(int argc, char **argv);  /* the render filter's other process (sharpen_stand.c) */
+void sharpen_win_ahead(int neural);  /* frame generation is prepared for a window to come (MSG_PREPARE) */
 int sharpen_win_timeout(void);   /* ms the poll may wait while one prepares, -1 */
 int sharpen_win_fd(void);        /* readable when a render-filter job has news for sharpen_win_poll (-1: none, the timeout polls instead) */
 void sharpen_win_forget(struct window *w, int buf);
@@ -435,20 +461,27 @@ struct sharpen;
 struct sharpen *sharpen_win_ready(struct window *w, int a, int b);  /* the GLES sharpen instance iff the pass is ready and buffers a and b are imported, else NULL */
 int sharpen_win_commit_blend(struct window *w, int slot, int fresh, int ow, int oh);  /* attach output slot `slot` to the surface and commit (no app-buffer give-back); -1 if the slot has no dmabuf */
 struct sharpen *sharpen_win_sharpen(struct window *w);              /* the GLES sharpen instance while the pass is ready, else NULL */
+int sharpen_win_own_pixels(const struct window *w, int bw, int bh, int ow, int oh);  /* 1: a bw x bh buffer is the window's own picture (a rounding pixel off at most): no filter on it */
 int sharpen_win_buf_size(struct window *w, int buf, int *bw, int *bh);  /* an imported app buffer's size: 0, or -1 */
 float sharpen_win_sharpness(const struct window *w);                 /* the render filter's sharpness for the window's render-sharpness (sharpen_render's) */
 void sharpen_win_slot_unbind(struct window *w, int slot);            /* a fresh output slot kept unshown: its next attach makes a new wl_buffer */
+void sharpen_win_trim(struct window *w);                             /* drops the wl_buffers of output slots whose memory was given back */
+int sharpen_win_busy(const struct window *w);  /* the render filter draws a frame of the app that is not shown yet */
 void sharpen_win_ep_add(int fd);  /* add/remove a fence fd to sharpen_win's shared epoll (sharpen_win_fd) so the main loop wakes on it */
 void sharpen_win_ep_del(int fd);
 /* the frame-generation scheduler (framegen.c) */
 int fgwin_want(const struct window *w);       /* frame generation is asked for on this window (the setting or APKLAYER_FRAMEGEN) */
 int fgwin_set(const struct window *w);        /* the window's framegen setting is on (whatever its state: paused, latched off) */
+void fgwin_rate(struct window *w, int buf);   /* an app frame, before anything else sees it: framegen steps aside while the game runs at a whole multiple (2 or more) of the display's rate */
 int fgwin_frame(struct window *w, int buf);   /* 1 = framegen owns this frame, 0 = fall back to the plain present */
-int fgwin_upscales(const struct window *w);   /* the render filter runs after frame generation, on each picture at the game's size (1 fast, 2 FSR 1's EASU + RCAS), 0 before it */
+int fgwin_upscales(const struct window *w);   /* the render filter runs after frame generation, on each picture at the game's size (1), or before it (0) */
 int fgwin_picture(struct window *w, int slot, int fresh, int ow, int oh);  /* the render filter's picture in output slot `slot`: 1 = framegen keeps it (and shows it) */
 void fgwin_forget(struct window *w, int buf); /* an app buffer was dropped: clear retention, abort a cycle that used it */
+int fgwin_holds(const struct window *w, int buf); /* framegen still needs app buffer buf: a wl_buffer release is not passed on, framegen gives it back */
 void fgwin_poll(struct window *w);            /* main loop: commit the tween in flight when its fence signals */
-int fgwin_busy(struct window *w);             /* a tween fence is in flight or a cycle is active (the hung-GPU and wedge watchdogs keep the loop alive) */
+int fgwin_timeout(struct window *w);
+void fgwin_reset(struct window *w);  /* the GPU was reset: the app's newest frame is shown as it is, everything goes back, the next frame starts anew */          /* ms the main loop may sleep: to the next picture's refresh, 1000 (the hung-GPU and wedge watchdogs), -1 idle */
+int fgwin_idle_ms(const struct window *w);    /* ms until an idle window's frame generation gives its GPU memory back (0: now), -1 nothing to wait for */
 void fgwin_destroy(struct window *w);
 int dshm_import(struct window *w, const int32_t *m, int fd);  /* dmabuf_shm.c */
 void dshm_show(struct window *w, int buf, const int32_t *damage);
@@ -463,7 +496,7 @@ void gamepad_client_hello(struct client *c);
 void gamepad_pollfds(struct pollfd *p);
 void gamepad_dispatch(struct pollfd *p);
 void gamepad_rumble(const int32_t *v, uint32_t len);
-void activate_message(const uint8_t *p, uint32_t len);  /* activation.c */
+void activate_message(struct client *c, const uint8_t *p, uint32_t len);  /* activation.c */
 extern struct xdg_activation_v1 *activation;  /* activation.c */
 extern struct zxdg_decoration_manager_v1 *deco_mgr;  /* decoration.c */
 void decoration_create(struct window *w);
@@ -493,6 +526,8 @@ void window_nav_layer(struct window *w);  /* MSG_NAVBAR_LAYER */
 void window_gamemode(int on);  /* MSG_GAMEMODE */
 int gamemode_wanted(void);  /* game mode on: GAMESCOPE_WAYLAND_DISPLAY, APKLAYER_GAMEMODE or `apklayer gamemode` */
 void window_set_fullscreen(struct window *w, int on);  /* MSG_FULLSCREEN */
+extern int seat_touch;  /* registry.c: the seat has a touchscreen */
+void window_open_state(struct window *w, int open, int dialog);  /* WO_*: before the window's first commit */
 void window_nav_action(struct window *w, int button);    /* a navigation bar button (NAV_*) was pressed */
 void window_send_back(struct window *w, int from_navbar); /* pointer.c: KEYCODE_BACK down and up (from_navbar: KEYMETA_NAVBAR) */
 int window_nav(const struct window *w);  /* geometry.c: the navigation bar inset in effect (logical) */

@@ -4,6 +4,7 @@
 #include "build_props.h"
 #include "sandbox.h"
 
+#include "device_hals.h"
 #include "providers.h"
 #include "gpus.h"
 #include "flatpak.h"
@@ -72,11 +73,31 @@ void stageDeviceCodecXml(const Instance& inst) {
     for (const std::string& f : listDir(host))
         if (f.rfind("media_codecs", 0) == 0 && f.size() > 4 && f.substr(f.size() - 4) == ".xml")
             if (auto text = readFile(join(host, f))) writeFile(join(own, f), *text);
+    // an AIDL Codec2 store (an Android 15 vendor): its <hal> blocks go into the instance's VINTF
+    const std::string file = join(own, "vintf/manifest/device-codec2.xml"), hals = deviceAidlHals("android.hardware.media.c2");
+    unlink(file.c_str());
+    if (hals.empty()) return;
+    makeDirs(join(own, "vintf/manifest"));
+    // and Android's own "software" store (AAC and the rest of c2.android.*), declared on the system side of the device
+    const std::string software = "<hal format=\"aidl\"><name>android.hardware.media.c2</name><version>1</version><fqname>IComponentStore/software</fqname></hal>\n";
+    writeFile(file, "<manifest version=\"1.0\" type=\"device\">\n" + hals + software + "</manifest>\n");
+}
+
+// camera = device with an AIDL provider (an Android 15 vendor): cameraserver asks the VINTF for it, so the device's <hal> blocks for it
+// go into the instance's (a HIDL provider is found through hwservicemanager).
+void declareDeviceCamera(const Instance& inst) {
+    const std::string own = join(inst.runtimeDir, "android-root/vendor/etc/vintf/manifest"), file = join(own, "device-camera.xml");
+    const std::string hals = deviceAidlHals("android.hardware.camera.provider");
+    unlink(file.c_str());  // an earlier start's
+    if (hals.empty()) return;
+    makeDirs(own);
+    writeFile(file, "<manifest version=\"1.0\" type=\"device\">\n" + hals + "</manifest>\n");
 }
 
 // graphics = device (a Halium device, docs/HALIUM.md): the instance's VINTF declares neither apklayer's AIDL allocator nor its mapper
 // (libui then takes the device's gralloc 4: allocator@4.0 through the host context, the passthrough mapper); own copies of the
-// shared manifests without those HALs, which the path layer serves before the shared ones.
+// shared manifests without those HALs, which the path layer serves before the shared ones. A gralloc 5 vendor (a native "mapper"
+// HAL: MediaTek's on Android 15) has its own fragments for the AIDL allocator and the stable-C mapper: those are declared instead.
 void undeclareOwnGraphics(const Instance& inst, const Layout& l) {
     const std::string own = join(inst.runtimeDir, "android-root/vendor/etc/vintf"), shared = join(l.native, "android-root/vendor/etc/vintf");
     for (const std::string& f : {std::string("manifest.xml"), std::string("manifest/apklayer.xml")}) {
@@ -97,6 +118,20 @@ void undeclareOwnGraphics(const Instance& inst, const Layout& l) {
         out += text->substr(at);
         makeDirs(dirName(join(own, f)));
         writeFile(join(own, f), out);
+    }
+    // shortcut: from the device's manifest fragments only; a vendor that declares them in its main manifest.xml needs those <hal> blocks cut out
+    const std::string device = "/proc/self/root/vendor/etc/vintf/manifest";  // the host's /vendor (as in stageDeviceCodecXml)
+    std::string allocator, mapper;
+    for (const std::string& f : listDir(device)) {
+        auto text = readFile(join(device, f));
+        if (!text) continue;
+        if (text->find("<name>android.hardware.graphics.allocator</name>") != std::string::npos && text->find("format=\"aidl\"") != std::string::npos) allocator = *text;
+        if (text->find("<name>mapper</name>") != std::string::npos && text->find("format=\"native\"") != std::string::npos) mapper = *text;
+    }
+    if (!mapper.empty() && !allocator.empty()) {
+        makeDirs(join(own, "manifest"));
+        writeFile(join(own, "manifest/device-allocator.xml"), allocator);
+        writeFile(join(own, "manifest/device-mapper.xml"), mapper);
     }
 }
 
@@ -211,7 +246,7 @@ bool waitForProperty(const Layout& l, const NativeEnv& ne, const char* name, con
 // clients), and the started shell reports readiness itself: it writes to APKLAYER_SHELL_READY_FD after listen() (EOF: it died first). A shell
 // that neither listens nor dies (a compositor that does not answer its roundtrips) is ended after kShellStartMs: callers fail instead of blocking.
 static const int kShellStartMs = 10000;
-bool startShell(const Layout& l, Spawn shell) {
+bool startShell(const Layout& l, Spawn shell, int* shellPid) {
     int ready[2];
     if (pipe2(ready, O_CLOEXEC) != 0) die("pipe failed");
     fcntl(ready[1], F_SETFD, 0);  // the shell inherits the write end
@@ -219,6 +254,7 @@ bool startShell(const Layout& l, Spawn shell) {
     shell.displayPath = true;  // every frame of every window
     shell.env["APKLAYER_SHELL_READY_FD"] = std::to_string(ready[1]);
     int pid = spawn(shell);
+    if (shellPid) *shellPid = pid;
     close(ready[1]);
     pollfd p{ready[0], POLLIN, 0};
     int n;
@@ -354,12 +390,12 @@ static std::string derivedProperties(const Layout& l, const NativeEnv& ne, const
 // mapper in apklayer's processes refuses a buffer the device's allocator made otherwise. Android's vendor namespaces (ro.vendor., vendor.)
 // come along; other debug.* do not (debug.hwui.*, debug.sf.* would change apklayer's own renderer and compositor). A Halium device sets
 // them at boot, outside its prop files (and /vendor/build.prop is root's): libhybris's getprop lists its live property area.
-static std::string deviceGraphicsProperties(const Instance& inst) {
+static std::string deviceGraphicsProperties(const Instance& inst, std::string* rest) {
     Spawn get;
     get.argv = {"/usr/bin/getprop"};
     get.env = hostToolEnv();
     int status = 0;
-    std::string out = exists("/usr/bin/getprop") ? runCapture(get, &status) : "", props;
+    std::string out = exists("/usr/bin/getprop") ? runCapture(get, &status) : "", props, others;
     std::set<std::string> found;
     for (size_t at = 0, end; at < out.size(); at = end + 1) {
         end = out.find('\n', at);
@@ -371,7 +407,15 @@ static std::string deviceGraphicsProperties(const Instance& inst) {
         bool wanted = key == "ro.hardware.egl" || key == "ro.hardware.vulkan" || key == "ro.board.platform" || key == "ro.opengles.version";
         // ro.media.xml_variant.: which media_codecs*.xml the device reads (QTI: media_codecs_lahaina.xml); without it no device codecs are listed (graphics = device, the Halium default)
         for (const char* prefix : {"ro.vendor.", "vendor.", "debug.mediatek.", "ro.media.xml_variant."}) wanted = wanted || key.rfind(prefix, 0) == 0;
-        if (!wanted || value.empty()) continue;
+        if (value.empty()) continue;
+        if (!wanted) {
+            // the device's other ro.* for apps, under everything apklayer sets. Not its serial numbers and boot state, nor what would retune apklayer's own renderer and runtime
+            bool keep = key.rfind("ro.", 0) == 0 && key.find("serial") == std::string::npos;
+            for (const char* prefix : {"ro.boot", "ro.ril.", "ro.hwui.", "ro.surface_flinger.", "ro.sf.", "ro.dalvik.", "ro.zygote", "ro.apex.", "ro.config.", "ro.crypto.", "ro.lmk."})
+                keep = keep && key.rfind(prefix, 0) != 0;
+            if (keep) others += key + "=" + value + "\n";
+            continue;
+        }
         // MediaTek's EGL layer (libGLES_meow, a wrapper over Mali's) crashes SurfaceFlinger's dlopen under libdl_bio (docs/HALIUM.md): Mali's own does the work
         if (key == "ro.hardware.egl" && value == "meow" && exists("/vendor/lib64/egl/libGLES_mali.so")) value = "mali";
         props += key + "=" + value + "\n";
@@ -381,6 +425,8 @@ static std::string deviceGraphicsProperties(const Instance& inst) {
         if (!found.count(key)) fprintf(stderr, "apklayer: graphics = device, but the device's %s is unknown\n", key);
     std::string file = join(inst.runtimeDir, "device.prop");
     writeFile(file, props);
+    *rest = join(inst.runtimeDir, "device-rest.prop");
+    writeFile(*rest, others);
     return file;
 }
 
@@ -402,23 +448,27 @@ static void loadProperties(const Layout& l, const Instance& inst, const NativeEn
         writeFile(file, props);
         propFiles.insert(propFiles.begin() + (exists(inst.propOverrides()) ? 1 : 0), file);
     }
-    if (deviceGraphics(l, inst)) propFiles.insert(propFiles.begin() + (propFiles.size() > 3), deviceGraphicsProperties(inst));  // after the overrides' first copy
+    std::string deviceRest;
+    if (deviceGraphics(l, inst)) propFiles.insert(propFiles.begin() + (propFiles.size() > 3), deviceGraphicsProperties(inst, &deviceRest));  // after the overrides' first copy
+    std::string displayProp = join(inst.root, "display.prop");
     if (int density = displayDensity(l); density > 0 && density != 160) {  // ro.sf.lcd_density: this display's, before apklayer.prop's 160 (write-once)
-        std::string file = join(inst.root, "display.prop");
-        writeFile(file, "ro.sf.lcd_density=" + std::to_string(density) + "\n");
-        propFiles.insert(propFiles.begin() + (exists(inst.propOverrides()) ? 1 : 0), file);
+        writeFile(displayProp, "ro.sf.lcd_density=" + std::to_string(density) + "\n");
+        propFiles.insert(propFiles.begin() + (exists(inst.propOverrides()) ? 1 : 0), displayProp);
+    } else {
+        unlink(displayProp.c_str());  // an earlier display's: launches read it (addDensity, cli/run.cpp)
     }
     if (deviceDomain(l, inst, "media")) {
         // the device's Codec2 is HIDL (a Halium 12 vendor): libcodec2's client takes the HAL media.c2.hal.selection names, which apklayer.prop
         // sets to aidl: loaded last (a plain property keeps the last value). The pool mask is Android's default (ION | BUFFERQUEUE), not apklayer.prop's
         // gralloc BLOB: the device's HAL takes only an ION/dmabuf handle as a linear input block (a BLOB one it reads as graphic: "Invalid rect info")
         std::string file = join(inst.runtimeDir, "media-device.prop");
-        writeFile(file, "media.c2.hal.selection=hidl\ndebug.stagefright.c2-poolmask=327680\n");
+        writeFile(file, std::string(deviceAidlHals("android.hardware.media.c2").empty() ? "media.c2.hal.selection=hidl\n" : "") + "debug.stagefright.c2-poolmask=327680\n");
         propFiles.push_back(file);
     }
     std::string derived = join(inst.runtimeDir, "derived.prop");
     writeFile(derived, derivedProperties(l, ne, propFiles, exists(inst.propOverrides()) ? inst.propOverrides() : std::string()));
     propFiles.insert(propFiles.begin(), derived);
+    if (!deviceRest.empty()) propFiles.push_back(deviceRest);  // last, and not part of the derivation: ro.* is write-once, so it only fills what nothing else set
     Spawn prop;
     prop.argv = {join(n, "bin/aprop"), "load"};
     prop.argv.insert(prop.argv.end(), propFiles.begin(), propFiles.end());
@@ -448,8 +498,8 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
         // they pile up, one file per launch (hundreds in the owner's default instance in a day)
         if ((f.rfind("vdisplay-", 0) == 0 || f.rfind("shell-", 0) == 0) && f.size() > 6 && f.substr(f.size() - 6) == ".log.1") unlink(join(inst.logs(), f).c_str());
     for (const std::string& f : listDir(inst.logs()))
-        // the previous stack's logs become <name>.log.1: a service that crashed (and ended that stack) keeps its reason; stack.log is this daemon's own stderr, already open
-        if (f.size() > 4 && f.substr(f.size() - 4) == ".log" && f != "stack.log") rename(join(inst.logs(), f).c_str(), join(inst.logs(), f + ".1").c_str());
+        // the previous stack's logs become <name>.log.1: a service that crashed (and ended that stack) keeps its reason; stack.log is this daemon's own stderr, already open; setup.log a setup's, which starts stacks while writing it
+        if (f.size() > 4 && f.substr(f.size() - 4) == ".log" && f != "stack.log" && f != "setup.log") rename(join(inst.logs(), f).c_str(), join(inst.logs(), f + ".1").c_str());
 
 
     // a fresh property store per stack (ro.* is write-once); ensureStack already made it when a client waits on the ready property
@@ -485,6 +535,7 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
     else unlink(localMarker.c_str());
     for (const ProviderService& p : providers) stageManifest(inst, l, true, "apklayer-" + p.name + ".xml", p.manifest);
     if (deviceGraphics(l, inst)) undeclareOwnGraphics(inst, l);
+    if (deviceDomain(l, inst, "camera")) declareDeviceCamera(inst);
     if (deviceDomain(l, inst, "media")) stageDeviceCodecXml(inst);
     trace("stack: manifests staged");
     loadProperties(l, inst, ne);
@@ -504,15 +555,7 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
     std::vector<Service> running;
     auto spec = [&](const std::string& name, const std::string& lib, const std::vector<std::string>& args, const std::string& backend = "") {
         Spawn s;
-        std::string bionicPath = ne.env.at("BIONIC_LD_LIBRARY_PATH");
-        if (ne.env.count("APKLAYER_ANGLE_ACTIVE")) {
-            // Services load ANGLE from the system namespace. btload takes its own explicit
-            // search path, so retain the runtime system directory there as well as in env.
-            std::string anglePath = join(join(n, "android-root/system"), "lib64");
-            if (bionicPath.find(anglePath) == std::string::npos) bionicPath = anglePath + ":" + bionicPath;
-            ne.env["BIONIC_LD_LIBRARY_PATH"] = bionicPath;
-        }
-        s.argv = {l.btload(), bionicPath, lib, "--main"};
+        s.argv = {l.btload(), ne.env.at("BIONIC_LD_LIBRARY_PATH"), lib, "--main"};
         s.argv.insert(s.argv.end(), args.begin(), args.end());
         s.env = ne.env;
         if (name == "surfaceflinger" && (ne.env.count("APKLAYER_ANGLE_GLES") || ne.env.count("APKLAYER_ANGLE_DEVICE"))) {
@@ -631,6 +674,19 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
     if (!sensors && staged(l, "libapklayer_sensorservice.so")) start("sensorservice", "libapklayer_sensorservice.so", {});
     // camera = device: the device's HIDL provider through the host hwbinder context, cameraserver over it (libhidl 0003 lists it)
     if (deviceDomain(l, inst, "camera") && staged(l, "libapklayer_cameraserver.so")) lazy("cameraserver", "libapklayer_cameraserver.so", {});
+    // no camera at all: cameraserver still serves "processinfo" on demand, else every codec reclaim waits 10 s for it (#26)
+    // (no lazy services, as in the sandbox: it runs from the start)
+    if (staged(l, "libapklayer_cameraserver.so") && std::none_of(running.begin(), running.end(), [](const auto& r) { return r.name == "cameraserver"; })) {
+        if (lazyFd < 0) {  // not waited for at readiness: with no camera it registers only once the hub answers its permission checks
+            start("cameraserver", "libapklayer_cameraserver.so", {});
+            running.back().names = {"processinfo"};
+        }
+        else {
+            Spawn s = spec("cameraserver", "libapklayer_cameraserver.so", {});
+            s.env["APKLAYER_LAZY_SERVICE"] = "1";
+            running.push_back({"cameraserver", 0, -1, s, 0, {"processinfo"}});
+        }
+    }
     if (!tool.empty()) {
         // smoke tools draw on stack 0: give them the same virtual-display sink an app uses
         if (staged(l, "libapklayer_vdisplay.so"))
@@ -645,7 +701,7 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
     if (staged(l, "libapklayer_audioserver.so")) waitFor.push_back("media.audio_policy");
     if (sensors && staged(l, "libapklayer_sensorservice.so")) waitFor.push_back("sensorservice");  // the HAL listed its sensors (sensor_features) by then
     for (const Service& s : running)  // an app's first camera list (the provider joins cameraserver whenever it registers); started on first use: no wait
-        if (s.name == "cameraserver" && s.pid > 0) waitFor.push_back("media.camera");
+        if (s.name == "cameraserver" && s.pid > 0 && s.names.empty()) waitFor.push_back("media.camera");  // names: the one for "processinfo" only
     std::vector<int> waiters;
     for (const std::string& svc : waitFor) {
         Spawn w;
@@ -684,6 +740,11 @@ int runStackDaemon(const Layout& l, const Instance& inst, const std::vector<std:
                 if (!s.names.empty() && WIFEXITED(st) && WEXITSTATUS(st) == 0) { fds[i].fd = -1; s.pid = 0; continue; }  // a lazy one without clients: the next lookup starts it
                 if (!essential(s.name) && s.restarts < kMaxRestarts) {
                     s.restarts++;
+                    // exit 1: the sensors backend cannot start here (a sensorfwd that never answers). The fake one instead, else SensorService,
+                    // and with it the stack's readiness, waits for the HAL for ever
+                    if (s.name == "sensors" && WIFEXITED(st) && WEXITSTATUS(st) == 1)
+                        for (const ProviderService& p : providers)
+                            if (p.name == s.name) s.spec = spec(p.name, p.front, {}, join(dirName(p.backend), "libapklayer-sensors-fake.so"));
                     s.pid = spawn(s.spec);
                     s.pidfd = pidfdOpen(s.pid);
                     fds[i].fd = s.pidfd;

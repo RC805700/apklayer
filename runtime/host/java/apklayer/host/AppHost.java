@@ -102,7 +102,7 @@ public final class AppHost implements Runnable {
 
         Display display = app.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
         int width = display.getWidth(), height = display.getHeight();
-        float density = app.getResources().getDisplayMetrics().density;
+        float density = HostConfiguration.global().getDisplayMetrics().density;
         logicalW = Math.round(width / density);
         logicalH = Math.round(height / density);
         logicalScale = Math.round(density * 100);
@@ -113,11 +113,11 @@ public final class AppHost implements Runnable {
             public void configure(int w, int h, int scalePct, int dpi, int navPx, int outputW, int outputH, int imePx, boolean mobileStyle) {
                 outputPxW = outputW;
                 outputPxH = outputH;
-                mobile = mobileStyle;
+                mobile = HostImeWindow.phone = mobileStyle;
                 hostResize(w, h, scalePct, dpi, navPx);
                 // the host's on-screen keyboard (the phones' Maliit): the IME's insets, apart from the bar; softInputMode does the rest
                 if (imePx != imeShown) System.out.println("[apklayer] host keyboard " + (imeShown = imePx) + " px");
-                org.robolectric.shadows.NavigationBarInset.setIme(imePx);
+                org.robolectric.shadows.NavigationBarInset.setIme(Math.max(imePx, HostImeWindow.height()));
             }
 
             @Override
@@ -213,8 +213,10 @@ public final class AppHost implements Runnable {
         text.shell = shell;
         text.clipboard.shell = shell;
         text.followShowRequests();
+        if (shell != null) HostDrag.toDesktop = text.clipboard::dragOut;
         app.getSystemService(android.content.ClipboardManager.class).addPrimaryClipChangedListener(text::onAppClipboardChanged);
         HostKeyStore.install();
+        HostDrag.install();
         AppEnvironment.installSystemPackage(app);
         // the manifest providers were created before Application.onCreate (ShadowHostInstrumentation)
         if (System.getProperty("apklayer.webviewprovider") != null) { // Android's RuntimeInit installs a handler that logs and kills the process; Chromium's JniAndroid calls it
@@ -323,6 +325,9 @@ public final class AppHost implements Runnable {
     private long runMs, loopStart;
     private static AppHost running;
 
+    /** Another activity start reached this running app: its window comes forward, as Android brings the task (it stayed behind the caller's). */
+    static void raise() { AppHost host = running; if (host != null && host.loopShell != null) host.loopShell.sendActivate(); }
+
     /** The window process's input path (`apklayer ui`, HostUiAutomation); null before the app's window is set up. */
     static HostInput input() { AppHost host = running; return host == null ? null : host.input; }
 
@@ -354,6 +359,7 @@ public final class AppHost implements Runnable {
         for (String tag; shell != null && (tag = shell.pollLayout()) != null; took = true) HostInputMethods.layout(tag);
         for (String clip; shell != null && (clip = shell.pollClipboard()) != null; took = true) text.clipboardIn(clip);
         for (ShellClient.ClipRich rich; shell != null && (rich = shell.pollClipboardRich()) != null; took = true) text.clipboard.in(rich);
+        for (ShellClient.Hover h; shell != null && (h = shell.pollHover()) != null; took = true) HostDrop.hover(h);  // before the drop, as sent
         for (ShellClient.Drop d; shell != null && (d = shell.pollDrop()) != null; took = true) HostDrop.drop(text.clipboard.read(d.clip(), true), d.x(), d.y());
         for (; !script.isEmpty() && script.firstKey() <= elapsed; took = true) scriptRunner.runStep(script.pollFirstEntry().getValue());
 
@@ -492,7 +498,7 @@ public final class AppHost implements Runnable {
             if (c.get() != a) continue;
             ActivityController<? extends Activity> top = stack.peek();
             if (host.task.stopped.contains(a)) return;  // a stopped activity is relaunched at its restart: not modelled
-            android.content.res.Resources res = org.robolectric.RuntimeEnvironment.getApplication().getResources();
+            android.content.res.Resources res = HostConfiguration.global();
             c.configurationChange(new android.content.res.Configuration(res.getConfiguration()), res.getDisplayMetrics(), ~android.content.pm.ActivityInfo.CONFIG_WINDOW_CONFIGURATION);
             c.get().setRequestedOrientation(a.getRequestedOrientation());
             host.task.recreated(a, c.get());
@@ -633,7 +639,7 @@ public final class AppHost implements Runnable {
         logicalDpi = dpi;
         System.out.println("[apklayer] configure " + w + "x" + h + " @" + scalePct + "% -> " + wdp
                 + "x" + hdp + "dp @" + dpi + "dpi (" + pw + "x" + ph + " px), navigation bar " + navPx + " px");
-        org.robolectric.shadows.NavigationBarInset.set(navPx);
+        org.robolectric.shadows.NavigationBarInset.set(HostImeWindow.navBar = navPx);
         NativeWindowResize.resizing(new ArrayList<>(stack));
         // before the app sees the new shape: a Camera1 app opens or sets its display orientation from onConfigurationChanged or the view's size
         HostCameraShadows.windowShape(h > w);

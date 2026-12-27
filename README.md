@@ -31,7 +31,7 @@ apklayer-shell ──> one Wayland window per app                               
 | Package | For |
 |---|---|
 | deb (noble, trixie, resolute; arm64, amd64) | Ubuntu, Debian |
-| RPM (Fedora 43, 44, 45; x86_64, aarch64) | Fedora |
+| RPM (Fedora 44, 45, Rawhide; x86_64, aarch64) | Fedora |
 | `.pkg.tar.zst` (x86_64) | Arch Linux |
 | click | Ubuntu Touch 24.04 phones (no root, survives OTA updates) |
 | RPM (aarch64) | Sailfish OS phones |
@@ -41,7 +41,7 @@ Packages, the runtime bundle and `releases.json`: `docs/RELEASES.md`. Install st
 
 **Phones.** Ubuntu Touch and Sailfish (Halium): the device's own GPU (Mali), cameras (camera2 and Camera1), hardware video decode and encode, sensors, GPS, vibration, audio, on-screen keyboard and file picker through the shell's own services (`docs/HALIUM.md`). Open items for phones are listed in `docs/PLAN.md`.
 
-**Graphics.** Android's own HWUI and SurfaceFlinger, frames to the compositor as dmabufs with real vsync. GLES and Vulkan (own Vulkan HAL), checked on NVIDIA, AMD, Intel and Mali; choose the GPU per instance (`apklayer gpu set`). Optional ANGLE. Render scale 30-200 %, render filters (FSR 1, SGSR, a neural upscaler) and frame generation (2x-4x) per app or globally.
+**Graphics.** Android's own HWUI and SurfaceFlinger, frames to the compositor as dmabufs with real vsync. GLES and Vulkan (own Vulkan HAL), checked on NVIDIA, AMD, Intel and Mali; choose the GPU per instance (`apklayer gpu set`). Optional ANGLE. Render scale 30-200 %, render filters (SGSR 1 or a neural upscaler) and frame generation (2x, 4x or 6x) per app or globally.
 
 **Windows and input.** One Wayland window per app; mobile style (maximized, Android navigation bar, the phone's density) or desktop style, chosen automatically on phones. Fractional scaling, keyboard layouts and dead keys, Wayland text input and Maliit, mouse with wheel and capture, multi-touch, pen, gamepads (Xbox, DualShock 4, DualSense, Switch Pro; rumble), clipboard (text, HTML and one image both ways between the desktop selection and the app's ClipboardManager; not copied files, not Sailfish where Lipstick has no clipboard, not sandbox mode).
 
@@ -76,7 +76,7 @@ ninja -C b                                   # tool, shell, converter, host HALs
 meson install -C b --skip-subprojects        # the runtime into the prefix (bin/apklayer uses it)
 # no root step: binder is apklayer's own (docs/BINDER.md); the kernel's: sudo tools/host-setup/binder.sh, apklayer binder kernel
 bin/apklayer install app.apk | run <package|app.apk> | list | uninstall <package> | screenshot <package> <out.png> | ui <command> <package> (CI: docs/UI-AUTOMATION.md) | stop
-bin/apklayer instances | instance create|remove <id> | prop [set KEY VALUE | unset KEY] | info | clear-data | permissions [grant|revoke] | stop <package> | status
+bin/apklayer instances | instance create|remove|wipe <id> | prop [set KEY VALUE | unset KEY] | info | clear-data | permissions [grant|revoke] | stop <package> | status
 bin/apklayer gpus | gpu set <id>|unset         # the host's GPUs; the instance runs on the chosen one (default: the desktop compositor's)
 ```
 

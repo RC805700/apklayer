@@ -132,6 +132,11 @@ std::string installApp(const Layout& l, const Instance& inst, const std::vector<
     if (!exists(l.hostClasses()) || !exists(l.dex2jvmJar()))
         die("not built: no " + l.hostClasses() + " (docs/INSTALL.md: meson setup, ninja, meson install)");
     makeDirs(l.appsDir);
+    // staging of installs that were killed (atexit below covers a failure only): untouched for a day, none of them runs any more
+    for (const std::string& entry : listDir(l.appsDir)) {
+        struct stat st{};
+        if (entry.rfind(".install.", 0) == 0 && stat(join(l.appsDir, entry).c_str(), &st) == 0 && time(nullptr) - st.st_mtime >= 86400) removeTree(join(l.appsDir, entry));
+    }
     char pattern[4096];
     snprintf(pattern, sizeof pattern, "%s/.install.XXXXXX", l.appsDir.c_str());
     if (!mkdtemp(pattern)) die("cannot create a temporary directory in " + l.appsDir);
@@ -178,7 +183,19 @@ std::string installApp(const Layout& l, const Instance& inst, const std::vector<
         conv.logFile = join(inst.logs(), "convert.log");
         struct stat logStat{};
         size_t logStart = stat(conv.logFile.c_str(), &logStat) == 0 ? logStat.st_size : 0;  // the log is appended to: only this conversion's lines
-        if (runAndWait(conv) != 0) die("conversion failed (see " + conv.logFile + ")");
+        // Java's default heap limit is a quarter of the memory, and the collector uses what it may: WhatsApp's conversion peaked at 4.2 GB and
+        // stopped a phone, with 1 GB at 1.3 GB in the same time. Never above the default. A dex set that needs more converts again without: the
+        // converter may also exit 0 having left out the classes it had no memory for, so its log decides too
+        const bool capped = (unsigned long long)sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE) / 4 > 1ull << 30;
+        if (capped) conv.argv.insert(conv.argv.begin() + 1, "-Xmx1g");
+        int converted = runAndWait(conv);
+        if (capped && (converted != 0 || readFile(conv.logFile).value_or("").find("OutOfMemoryError", logStart) != std::string::npos)) {
+            printf("apklayer: %s needs more memory, converting again\n", name.c_str());
+            conv.argv.erase(conv.argv.begin() + 1);
+            logStart = stat(conv.logFile.c_str(), &logStat) == 0 ? logStat.st_size : 0;
+            converted = runAndWait(conv);
+        }
+        if (converted != 0) die("conversion failed (see " + conv.logFile + ")");
         trace("install: dex2jvm");
         // a class dex2jvm could not convert is installed as a stub that throws VerifyError when used (as ART's verifier fails one): say which
         std::vector<std::string> stubbed;
@@ -227,29 +244,24 @@ std::string installApp(const Layout& l, const Instance& inst, const std::vector<
     std::string old = join(dir, "info.properties");
     // an update as Android allows it (INSTALL_FAILED_UPDATE_INCOMPATIBLE, INSTALL_FAILED_VERSION_DOWNGRADE): the same signer, no lower version unless asked
     if (property(info, "signer").empty()) {  // PackageManagerService refuses an APK without a readable signing certificate
-        std::cerr << "apklayer: INSTALL_PARSE_FAILED_NO_CERTIFICATES: " << name << " is not signed" << std::endl;
-        std::exit(kInstallUnsigned);
+        die("INSTALL_PARSE_FAILED_NO_CERTIFICATES: " + name + " is not signed", kInstallUnsigned);
     }
     if (!property(info, "missingLibraries").empty()) {  // PackageManagerService: a required <uses-library> the device does not have
-        std::cerr << "apklayer: INSTALL_FAILED_MISSING_SHARED_LIBRARY: " << pkg << " requires " << property(info, "missingLibraries") << std::endl;
-        std::exit(kInstallMissingLibrary);
+        die("INSTALL_FAILED_MISSING_SHARED_LIBRARY: " + pkg + " requires " + property(info, "missingLibraries"), kInstallMissingLibrary);
     }
     if (!property(info, "signerMismatch").empty()) {
-        std::cerr << "apklayer: INSTALL_FAILED_UPDATE_INCOMPATIBLE: " << pkg << " is installed with another signature" << std::endl;
-        std::exit(kInstallIncompatible);
+        die("INSTALL_FAILED_UPDATE_INCOMPATIBLE: " + pkg + " is installed with another signature", kInstallIncompatible);
     }
     if (exists(old) && !allowDowngrade && atoll(property(info, "versionCode").c_str()) < atoll(property(old, "versionCode").c_str())) {
-        std::cerr << "apklayer: INSTALL_FAILED_VERSION_DOWNGRADE: " << pkg << " " << property(old, "versionCode") << " is installed, this is "
-                  << property(info, "versionCode") << " (install -d allows it)" << std::endl;
-        std::exit(kInstallDowngrade);
+        die("INSTALL_FAILED_VERSION_DOWNGRADE: " + pkg + " " + property(old, "versionCode") + " is installed, this is "
+                  + property(info, "versionCode") + " (install -d allows it)", kInstallDowngrade);
     }
     // the route of its native code (extracted into the staging directory, so a refused app leaves nothing behind)
     std::string route = extractLibs(l, tmp);
     if (route.empty()) {
-        std::cerr << "apklayer: INSTALL_FAILED_NO_MATCHING_ABIS: " << pkg << " has native libraries only for ABIs this machine cannot run (it runs "
-                  << kAbi << (*kBridgeAbi && exists(join(l.androidLibs, kBridgeLib)) ? std::string(", ") + kBridgeAbi : std::string())
-                  << (l.hasArm32() || l.hasArm32Bridge() ? ", armeabi-v7a, armeabi" : "") << ")" << std::endl;
-        std::exit(kInstallNoMatchingAbis);
+        die("INSTALL_FAILED_NO_MATCHING_ABIS: " + pkg + " has native libraries only for ABIs this machine cannot run (it runs "
+                  + kAbi + (*kBridgeAbi && exists(join(l.androidLibs, kBridgeLib)) ? std::string(", ") + kBridgeAbi : std::string())
+                  + (l.hasArm32() || l.hasArm32Bridge() ? ", armeabi-v7a, armeabi" : "") + ")", kInstallNoMatchingAbis);
     }
     makeDirs(dir);
     std::string oldUid = property(old, "uid");
@@ -295,7 +307,7 @@ std::string installApp(const Layout& l, const Instance& inst, const std::vector<
     const std::string asked = join(inst.stateDir, "autostart-microg");
     if (pkg == "com.google.android.gms" && !exists(asked)) {
         writeFile(asked, "1\n");
-        if (!autostartOn(inst)) {
+        if (!autostartOn(inst) && !exists(join(inst.stateDir, "idle-stop"))) {
             printf("apklayer: Play services delivers push messages to closed apps: turning instance %s always on (`apklayer instance autostart %s off` undoes it)\n",
                    inst.id.c_str(), inst.id.c_str());
             autostartCommand(l, {inst.id, "on"});

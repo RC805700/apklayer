@@ -17,6 +17,8 @@ void listAppsTsv(const Layout& layout, const Instance& instance);
 int appInfo(const Layout& layout, const Instance& instance, const std::string& package);
 // `clear-data <package>`: the app's files in this instance (stopped first)
 int clearData(const Layout& layout, const Instance& instance, const std::string& package);
+int clearCache(const Layout& layout, const Instance& instance, const std::string& package);
+int dataSizes(const Instance& instance, const std::vector<std::string>& packages);
 // `stop <package>`: that app's launches in this instance (the window JVMs and their sinks, component hosts)
 int stopApp(const Layout& layout, const Instance& instance, const std::string& package);
 // `instances`: id, running, binder devices present, instance root, always on (instance autostart, cli/autostart.cpp)

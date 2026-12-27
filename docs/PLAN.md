@@ -1,7 +1,6 @@
 # apklayer: open work
 
-Fix an item, then remove it. Do not remove an unfixed item.
-Long text of each item: `docs/history/PLAN-2026-12-15.md`.
+Short lines only (rule: `CLAUDE.md`). Old details: `docs/history/`.
 Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 
 ## Rules
@@ -10,77 +9,58 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - Hardware only through Android's own interfaces.
 - Replace a mapped library with a temp file and `mv`, never `cp`.
 - No cached app processes. Always-on only for push.
+- A background start (boot receiver, job) at the moment an app's window starts gives the app a second main process.
+
+## Droidian
+- Vendor codec service can deadlock and needs a reboot.
+- `APKLAYER_AOT=off` crashed in libjvm once; not reproduced since.
+- First response to a touch is about 85 ms (UBports 31 ms).
 
 ## Bugs
-- App startup speed: a heavy arm64 app (Ajax PRO, 2026-12-21) takes ~29 s to its first window. `-Dapklayer.perf` marks on the owner's x86_64 desktop: app class loader 3.3 s, hub registration 2.1 s, the app's own Application.onCreate 16.2 s (its native libraries through the translator - libajax-uclw-lib.so alone 7 s - WebRTC, Realm, Crashlytics), activity resumed 3.4 s, first frame draw 4.5 s (HWUI "Davey! 4516 ms"). Lite translation is no win (onCreate 14.5 s but loader 4.3 s); the spare JVM was taken (target received 0 ms). Investigate what our side can make faster: the class loader build, the hub registration, the first frame. Ajax PRO is maybe the heaviest case; measure a mid-size app too.
-- Drag and drop: desktop -> app works; hover feedback (DRAG_LOCATION before the drop) and app -> desktop drags are not done.
-- X11: 150 % untried on a real 150 % desktop; a hub dialog's owner app is guessed (HubInstallDialog should name it), untried in mobile style.
-- Ubuntu Touch haydn: release the camera/codec libs (av 0001-0009); X23 recheck (also its codec list with the CLI's `ro.media.xml_variant.` copy).
-- videoview passes on the MacBook with APKLAYER_GPU=renderD129 (AMD LINEAR path, 2026-12-16); the test does not assert which GPU ran.
-- Frame generation: first picture of a pair 13-15 ms at 1080p is GPU work (ZeroFG 6 + GL passes 3-4 + CPU 2 ms); only a cheaper flow would shrink it.
-- 25 stale dbus-daemon sessions on the MacBook (owner's).
-- Scoped storage: old links in the app's own data.
-- Frame generation: margin fixed (late 265 to 70 per 10 s).
-  UHD 630 checked: late 345 to 22 at 720p, 140 to 60 at 1080p.
-  Check 120 Hz (mp100).
-  First picture 13-15 ms: GPU work, see the Bugs line.
-  +20 ms latency at 30 fps; APKLAYER_FRAMEGEN_LATMARGIN=0 turns it off.
-- AIDA64 aborts at render scale 200 (needs the NVIDIA PC; 2026-12-16: not reproducible on UTM (aarch64, no berberis) or on the MacBook x86_64 (hello-arm64 / hello-vulkan-arm64 through berberis at render scale 200, fullscreen 6880x2880 px, 4 reopens, 2 instances in parallel, 0 ENOMEM; plain memfd RW+RX mmap pair fine with 100000 GiB reserved); open: take `strace -f -e trace=mmap,memfd_create` and /proc/<pid>/{status,limits} of AIDA64 on the NVIDIA PC at the failure).
-- Minecraft crashes in Google's PairIP check.
-- VP9 async decoder: open point after perf5.
-- Bilibili: ijkplayer MediaFormat.getInteger NPE.
-  Not reproduced: VP8/VP9/H.264 output formats have crop-*,
-  stride, slice-height, color-format. Needs the app's real key.
-- native-surface: one IllegalArgumentException seen, not
-  reproduced in 11 + 8 sequential + 8 four-way parallel runs; the
-  per-tree APKLAYER_NATIVE is not shared (tests/lib/vm.py), alone
-  groups run serially. Next time: keep the app log at once.
+- `apklayer setup --bundle <file>` without `--update` silently keeps the installed runtime.
+- Ubuntu Touch WhatsApp (#26): media download, logged-out screen and first-sync hang not explained; OMX allocator and microphone grant fixes not checked on a phone.
+- Ubuntu Touch: apklayer's window can stay frozen after switching away during setup, until Lomiri restarts (#18).
+- Ubuntu Touch: Lomiri has no window raise; Back to the caller's window is untested there.
+- Droidian: no real sensors when sensorfwd does not answer (seen beside Waydroid's sensor service); apklayer uses the fake ones.
+- X11: PRIMARY not bridged (no middle-click paste into or out of apps).
+- UT: slow cold start, F-Droid stalls, a few late scroll frames.
+- UT: SurfaceFlinger composites every frame; no HWUI frame metrics.
+- Video encoding is software only (needs an Android-side build; the server is in the owner's use).
+- AIDA64 aborts at render scale 200 (NVIDIA PC).
+- Minecraft: crashes in PairIP check.
+- Bilibili: MediaFormat crash (needs a real key).
+- Scoped storage: a later run follows a link to `Android/data` itself made in the app's own data.
+- Frame generation: about 3 ms of latency at 60 Hz on top of the one frame it holds (12 ms on a shared GPU).
+- Frame generation: with an empty shader cache, a new window has none for its first 3 s or more (the render filter alone works; that part is NVIDIA only).
+- Frame generation: fast-turning swords, thin and small things still double or vanish at times; a menu without a border can tear.
+- Frame generation on NVIDIA: no in-between pictures behind a game whose frame is one long draw, or one long pass without ANGLE; the 32-bit ANGLE 0009 to be run in an app.
+- Frame generation: a game of about 40 fps that fills the GPU in one submission a frame on 60 Hz often stays about 100 ms old.
+- Frame generation: on a full GPU a 144 or 180 Hz display misses part of its pictures behind a slow or Vulkan game (check with a real game).
+- Frame generation on integrated GPUs: a translucent HUD still smears in part; cost not measured on one.
+- GPU reset, hang or lost device: noticing and recovery never seen with a real one.
+- AMD integrated, full GPU: frame generation in an app is old and makes no pictures in between; `APKLAYER_FRAME_PACE=1` does not help there (SurfaceFlinger's copy waits behind the game); a full load can reset the compute ring.
+- GLES apps without ANGLE (AMD, Intel): a game that fills the GPU kept its window empty; fixed, to be run on Intel and arm64.
+- cage: it ignores window geometry, so our title bar is off the screen (workaround: fullscreen).
+- Video with ANGLE on NVIDIA: fixed, to be run on arm64.
+- arm32 on x86_64: gamepads, large video.
+- Clipboard: no paste in manager on Lomiri; UT copies HTML/images as text.
+- Android Auto: wired rerun, usb-moded handover, fastboot resets, wireless.
+- Build server: stale `vendor/apklayer/.find-ignore`; builds use the partial copy `vendor/apklayer-wgpu` (owner's to remove).
 
 ## Checks still to run
-- AV1 through VA (needs a GPU with AV1 decode: Intel Arc/Xe, RDNA2+; the MacBook UHD 630 and Navi 14 have none) or the dav1ddec GStreamer element (Ubuntu 26.04 ships none: not in plugins-bad/good/libav; only gst-plugins-rs gst-plugin-dav1d, unpackaged, needs cargo build; only aom av1dec exists, not accepted by codec.c; unverified).
+- AV1 through VA; Intel Arc/Xe buffers and VP8.
 - Game A/B for berberis 0304 and 0306.
-- Intel Arc/Xe: LINEAR buffers, VP8 through VA.
-- Scaled single layer in a real app (setFixedSize).
-- fp16 filter speed on a phone GPU.
-- CPU-drawn tiled windows: needs AOSP build + NVIDIA PC.
-- ANGLE on an arm64 desktop with a real Vulkan driver.
-- 3DMark full run through its UI.
-- Frame generation fast motion in a real game.
-
-## Input
-- Wheel and stylus on real hardware.
-- Non-Latin input: RTL cursor, bidi, layout hotkeys.
-- text-input-v3 on GNOME, KWin, Phosh.
-- Mouse capture with a real mouse.
-
-## Packaging
-- Double-click of .apk/.apks/.xapk in GNOME Files and Dolphin.
-- Flatpak launcher portal dialog.
-- Deb through PackageKit/pkexec: only with a polkit agent in a desktop session (headless gives "Failed to obtain authentication").
-- NVIDIA sandbox broker on a real NVIDIA box.
-- Release-candidate deb with the sandbox on for a day.
-- JDK 25 on the phones: speed not measured.
-- System-app reinstall on a runtime change (phone).
-
-## Hardware
-- NFC: PC/SC reader, neard, permission check, chooser.
-- Bluetooth: pairing on real devices, PIN dialog.
-- USB serial adapter.
-- Push: work-runtime test app (needs the AAR), resume after suspend.
-- Push: real Telegram/WhatsApp message through microG.
-- Sailfish: landscape keyboard, manager text field, Bluetooth.
-- Sailfish: location fix outdoors, sensors with screen off.
-- Sailfish: re-run phone-test groups (phone must be unlocked).
-- Ubuntu Touch: rotation, compact Install dialog, update banner.
-- Halium: vendor HALs, media = device.
-- Lomiri notifications: popup tap and actions.
-- Lipstick notifications: swipe-away, actions, stacking.
-
-## By eye
-- Needs a person: portal file chooser and pkexec (a logged-in desktop session), Google Sign-In (a Google account), audio by ear, Maliit/Lomiri keyboard look (phones), window raise of a relaunched app (KWin without a launcher's XDG_ACTIVATION_TOKEN keeps the other window on top; click-raise needs a pointer).
-- Godot 4 game (Pomodorot, arm64 on the x86_64 MacBook, 2026-12-16): Godot's runtime GLSL compile fails ("ERROR: 0:93: 'return' : type does not match" in libgodot, variant_stages empty), then a null-shader SIGSEGV in berberis (fault_addr 0x60). Not on UTM (no Vulkan presentation there). No x86_64 Godot 4 game APK on the hosts.
-- NewPipe fullscreen: host side fixed (synchronous hide, CHANGELOG 2026-12-16); the player itself is untested on a fresh data home (media.ccc.de link opens no player). Probe: tests/vm/newpipe-fullscreen.sh.
-- IME look: on the desktop the Android keyboard (FlorisBoard enabled) shows no window; typing reaches the field.
+- CPU-drawn tiled windows (NVIDIA PC).
+- 3DMark through its UI; frame generation in a real game, over 60 Hz, on GNOME and wlroots, on AMD and Intel.
+- Scaled single layer; fp16 filter speed on a phone.
+- videoview: assert which GPU ran.
+- X23 recheck (codec list too); Lipstick with the new vsync source.
+- MacBook: 25 stale dbus sessions (owner's).
+- Input: real stylus; RTL and layouts; text-input-v3 and mouse capture on KWin, Phosh.
+- Packaging: Flatpak portal, deb via pkexec, NVIDIA sandbox, a day with the sandbox, JDK 25 speed on phones, system-app reinstall.
+- Hardware: NFC, Bluetooth pairing, USB serial, push.
+- Phones: Sailfish (keyboard, Bluetooth, location, tests), UT (rotation, dialogs), Halium HALs, notifications.
+- By a person: file chooser, pkexec, Google sign-in, audio by ear, keyboard look, window raise on KWin.
 
 ## Upstream sync (2026-12-27)
 - Merge upstream main 2584caec (549 commits) into X11 while keeping `bridge/shell-x11`: take the runtime/host/dex2jvm/CLI/manager fixes; adapt the shared shell protocol (`HELLO` dialog package, `WINDOW_MODE` open field, `DRAG`/`PREPARE`) and shared `client.c`/`framegen` code; port render filter/frame generation afterwards; test x11-native, shell-smoke and live apps.

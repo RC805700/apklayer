@@ -21,6 +21,50 @@ static long answers_comp, answers_timer;
 static long long wait_sum, wait_max;  /* request to answer, us (stats) */
 static int last_was_clock;  /* the last answer came from the clock: the compositor is silent, the clock keeps the pace */
 static int dbg = -1;
+/* The frame callback rides the app's buffer commits (vsync_buffer_commit), as EGL clients take theirs; the clock, in phase with the last real answer,
+ * fills the frames that have none (apklayer patch). A callback on a commit without a buffer gives no vsync everywhere: Mir answers it at once, phoc on a
+ * 120 Hz panel mostly too late (60% of the answers came from the fallback, 16 ms sd). */
+static long long asked_us;
+static int capped;
+
+/* A compositor can report a faster mode than it shows (phoc on a Droidian phone: 120 Hz advertised, the panel and its frame callbacks at 60): apps then
+ * draw off the screen's beat and scrolling judders (apklayer patch). The app drawing faster than the callbacks (2+ buffers between two) shows the real
+ * pace: 16 such intervals of 60 Hz with none near 8 ms between them, on a mode of 84 Hz or more, and the windows are told 60. Remembered until the reboot.
+ * shortcut: only the 60 Hz case; a screen switched to a real 120 Hz stays at 60 until the reboot. */
+static int drawn;  /* buffers since the last callback */
+
+static int rate_note(char *path, size_t n)
+{
+    const char *run = getenv("XDG_RUNTIME_DIR");
+    return run && snprintf(path, n, "%s/apklayer-refresh-60", run) < (int)n;
+}
+
+int refresh_cap_mhz(void)
+{
+    static int noted = -1;
+    char path[512];
+    if (noted < 0) noted = rate_note(path, sizeof path) && !access(path, F_OK);
+    return noted || capped ? 60000 : 0;
+}
+
+static void learn_rate(long long now)
+{
+    static long long prev;
+    static int n;
+    long long d = now - prev;
+    int outran = drawn >= 2;
+    prev = now;
+    drawn = 0;
+    if (refresh_cap_mhz() || !source_win || window_refresh_mhz(source_win) < 84000) return;
+    if (d < 10000) n = 0;  /* a real 120 Hz screen answers every 8.3 ms */
+    else if (outran && d > 15000 && d < 17600 && ++n >= 16) {
+        char path[512];
+        capped = 1;
+        if (rate_note(path, sizeof path)) { FILE *f = fopen(path, "w"); if (f) fclose(f); }
+        fprintf(stderr, "[shell] vsync: the screen shows 60 Hz although its mode says more: windows are told 60\n");
+        display_refresh_changed();
+    }
+}
 
 static long long mono_us(void)
 {
@@ -53,7 +97,8 @@ int window_app_refresh_mhz(const struct window *w) { return uncapped(w) ? uncap_
 
 static long long interval_us(void)
 {
-    int mhz = source_win ? window_app_refresh_mhz(source_win) : output_refresh_mhz;
+    /* a suspended window that is still active (a locked screen, displays off) shows nothing: the output's refresh, not the uncapped rate (apklayer patch) */
+    int mhz = source_win ? (source_win->suspended ? window_refresh_mhz(source_win) : window_app_refresh_mhz(source_win)) : output_refresh_mhz;
     if (mhz <= 0) mhz = 60000;
     return source_win && source_win->suspended && !source_win->activated ? 100000 : 1000000000LL / mhz;  /* a hidden inactive window: 10 Hz */
 }
@@ -100,7 +145,10 @@ static void done(void *data, struct wl_callback *cb, uint32_t ms)
     wl_callback_destroy(cb);
     callback = NULL;
     source = NULL;
-    last_comp_us = mono_us();
+    long long now = mono_us();
+    learn_rate(now);
+    if (now - last_comp_us < interval_us() / 2) return;  /* no refresh of its own (a buffer replaced before it was shown) */
+    last_comp_us = now;
     last_was_clock = 0;  /* the compositor answers again (also when the clock answered these requests first) */
     answer(ms, 1);
 }
@@ -138,6 +186,13 @@ void display_refresh_changed(void)
         client_display_refresh(&clients[i], window_rates[i] ? window_rates[i] : active_rate);
 }
 
+static void ask_frame(struct wl_surface *surface)
+{
+    callback = wl_surface_frame(surface);
+    wl_callback_add_listener(callback, &listener, NULL);
+    asked_us = mono_us();
+}
+
 void vsync_source_changed(void)
 {
     struct window *chosen = request_slots ? timing_window() : NULL;
@@ -148,11 +203,19 @@ void vsync_source_changed(void)
     if (callback && source == next) return;
     if (callback) wl_callback_destroy(callback);
     callback = NULL;
-    source = next;
-    if (!next) return; /* pending requests follow the next mapped window (an uncapped one: the clock) */
-    callback = wl_surface_frame(next);
-    wl_callback_add_listener(callback, &listener, NULL);
-    wl_surface_commit(next);
+    source = next;  /* the next buffer of it asks (an uncapped one, or none: the clock answers) */
+}
+
+/* Before a commit that attaches a new buffer of w (apklayer patch): this is where the real frame callback comes from. */
+void vsync_buffer_commit(struct window *w)
+{
+    if (w != timing_window() || uncapped(w)) return;
+    drawn++;
+    if (callback && source == w->surface && mono_us() - asked_us < 50000) return;  /* one on its way; an old one (its buffer was never shown) is asked anew */
+    if (callback) wl_callback_destroy(callback);
+    source_win = w;
+    source = w->surface;
+    ask_frame(source);
 }
 
 void client_vsync_request(struct client *c, int id)
@@ -180,6 +243,10 @@ static long long due_us(void)
     long long iv = interval_us();
     if (uncapped(source_win)) return last_answer_us && last_answer_us + iv > pending_since ? last_answer_us + iv : pending_since;  /* at once, at most the uncapped rate */
     if (!on) return -1;
+    if (!callback) {  /* no buffer on its way: the next refresh of the last real answer's grid, a millisecond late so that answer wins */
+        long long after = pending_since > last_answer_us + iv / 2 ? pending_since : last_answer_us + iv / 2;
+        return last_comp_us && after > last_comp_us ? last_comp_us + ((after - last_comp_us) / iv + 1) * iv + 1000 : after + iv;
+    }
     if (last_was_clock && last_answer_us) return last_answer_us + iv;  /* the compositor is silent: the clock's next frame */
     long long due = pending_since + iv * 3 / 2;  /* the compositor's answer is late by half a frame */
     if (last_answer_us && last_answer_us + iv > due) due = last_answer_us + iv;  /* never faster than the refresh */

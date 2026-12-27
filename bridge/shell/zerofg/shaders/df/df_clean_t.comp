@@ -15,7 +15,10 @@ layout(local_size_x = ZFG_DF_TILE, local_size_y = ZFG_DF_TILE) in;
 
 const uint TL = ZFG_DF_TILE, TB = ZFG_DF_TILE + 8, THREADS = ZFG_DF_TILE * ZFG_DF_TILE;
 shared uint tile[TB][TB];
-shared float rows[TB][TL];
+shared uint bits[TB];  // apklayer patch: a row's doubts as a bit mask (was: rows[TB][TL], each pixel's sum over 9)
+
+// apklayer patch: five pixels of a column summed, 11 + 11 + 10 bits (the lost low bits are under a tenth of an 8-bit step): the 5 x 5 box in 5 + 5 reads, not 25
+shared uint cols[TL][TL + 4];
 
 vec3 dec(uint w) { return vec3(float(w & 1023u), float((w >> 10) & 1023u), float((w >> 20) & 1023u)) / 1023.0; }
 
@@ -39,30 +42,37 @@ void main() {
   ivec2 base = ivec2(gl_WorkGroupID.xy) * int(TL);
   // Listed: DF_OPTS 1.
   if (DF_OPTS != 0) {
-    int tw = (W + int(TL) - 1) / int(TL), th = (H + int(TL) - 1) / int(TL);
-    uint entry = c_words[uint(tw * th) + gl_WorkGroupID.x];
+    uint entry = c_words[uint(((W + 7) / 8) * ((H + 7) / 8)) + gl_WorkGroupID.x];  // apklayer patch: behind the 8 x 8 cells' counts
     base = ivec2(entry & 0xffffu, entry >> 16) * int(TL);
   }
   uint li = gl_LocalInvocationIndex;
+  if (li < TB) bits[li] = 0u;
+  barrier();
   for (uint k = li; k < TB * TB; k += THREADS) {
     ivec2 p = clamp(base - 4 + ivec2(int(k % TB), int(k / TB)), ivec2(0), ivec2(W - 1, H - 1));
-    tile[k / TB][k % TB] = midw[p.y * W + p.x];
+    uint m = midw[p.y * W + p.x];
+    tile[k / TB][k % TB] = m;
+    if (((m >> 30) & 1u) != 0u) atomicOr(bits[k / TB], 1u << (k % TB));
   }
   barrier();
-  for (uint k = li; k < TB * TL; k += THREADS) {
-    uint ty = k / TL, tx = k % TL;
-    float s = 0.0;
-    for (uint i = 0u; i < 9u; ++i) s += float((tile[ty][tx + i] >> 30) & 1u);
-    rows[ty][tx] = s;
+  if (DF_LIGHT) {
+    for (uint k = li; k < TL * (TL + 4); k += THREADS) {
+      const uint cy = k / (TL + 4), cx = k % (TL + 4);
+      uint rg = 0u, b = 0u;
+      for (uint j = 2u; j <= 6u; ++j) { uint m = tile[cy + j][cx + 2u]; rg += (m & 1023u) | ((m << 6) & 0x3ff0000u); b += (m >> 20) & 1023u; }
+      cols[cy][cx] = ((rg & 0xffffu) >> 2) | ((rg >> 18) << 11) | ((b >> 3) << 22);
+    }
+    barrier();
   }
-  barrier();
   int lx = int(gl_LocalInvocationID.x), ly = int(gl_LocalInvocationID.y);
   ivec2 p = base + ivec2(lx, ly);
   if (p.x >= W || p.y >= H) return;
   vec3 c = dec(tile[ly + 4][lx + 4]);
+  if ((DF_PRODUCT_OPTS & 2048) != 0 && (tile[ly + 4][lx + 4] >> 31) != 0u) return;  // apklayer patch: a held HUD pixel is right as it is (the final pass stored it)
   if (pc.a.z != 0) {
-    float d = 0.0;
-    for (int j = 0; j < 9; ++j) d += rows[ly + j][lx];
+    int n = 0;
+    for (int j = 0; j < 9; ++j) n += bitCount(bits[ly + j] & (0x1ffu << lx));
+    float d = float(n);
     float r = smoothstep(pc.p.x, pc.p.y, d / 81.0);
 #ifdef ZFG_DF_IMAGE_OUT
     // The product's listed cleanup follows final_opts 2048: that pass already
@@ -84,10 +94,15 @@ void main() {
         for (int j = 2; j <= 6; ++j)
           for (int k = 2; k <= 6; ++k) { vec3 q = dec(tile[ly + j][lx + k]); lo = min(lo, q); hi = max(hi, q); }
         s = clamp(s, lo, hi);
+      } else if (DF_LIGHT && pc.a.z != 2) {
+        vec3 sum = vec3(0.0);
+        for (int k = 0; k <= 4; ++k) { const uint m = cols[ly][lx + k]; sum += vec3(uvec3(m & 2047u, (m >> 11) & 2047u, m >> 22)); }
+        s = (sum + vec3(1.875, 1.875, 2.1875)) * vec3(4.0, 4.0, 8.0) / (25.0 * 1023.0);  // with what the shifts cut off on average
       } else if (pc.a.z != 2) {
+        uint rg = 0u, b = 0u;  // apklayer patch: the box summed as integers
         for (int j = 2; j <= 6; ++j)
-          for (int k = 2; k <= 6; ++k) s += dec(tile[ly + j][lx + k]);
-        s /= 25.0;
+          for (int k = 2; k <= 6; ++k) { uint m = tile[ly + j][lx + k]; rg += (m & 1023u) | ((m << 6) & 0x3ff0000u); b += (m >> 20) & 1023u; }
+        s = vec3(float(rg & 0xffffu), float(rg >> 16), float(b)) / (25.0 * 1023.0);
       }
       if (pc.a.z >= 2) {
         vec3 rb = texelFetch(realB, p, 0).rgb;

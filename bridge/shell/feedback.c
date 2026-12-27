@@ -7,10 +7,6 @@
 #include <sys/mman.h>
 #include <sys/sysmacros.h>
 #include "shell.h"
-#ifdef HAVE_SHARPEN_ZFG  /* the Vulkan headers come with ZeroFG (meson.build); libvulkan itself is loaded at run time */
-#include <dlfcn.h>
-#include <vulkan/vulkan.h>
-#endif
 
 uint32_t dmabuf_linear[DMABUF_LINEAR_MAX];
 int dmabuf_linear_n;
@@ -122,7 +118,8 @@ void dmabuf_bind(struct wl_registry *r, uint32_t name, uint32_t ver)
 /* The compositor's GPU as its sysfs device directory (the same for its primary and render node); 1 when unknown. */
 int print_compositor_gpu(void)
 {
-    if (!dmabuf_have_main_device) { fprintf(stderr, "[shell] the compositor gives no dmabuf feedback (linux-dmabuf v4)\n"); return 1; }
+    /* 3: the compositor answered and has none to give (Lomiri), which the CLI keeps; 1 is a failure, asked again (cli/gpus.cpp) */
+    if (!dmabuf_have_main_device) { fprintf(stderr, "[shell] the compositor gives no dmabuf feedback (linux-dmabuf v4)\n"); return 3; }
     char link[64], path[PATH_MAX];
     snprintf(link, sizeof link, "/sys/dev/char/%u:%u/device", major(dmabuf_main_device), minor(dmabuf_main_device));
     if (!realpath(link, path)) { fprintf(stderr, "[shell] %s: %s\n", link, strerror(errno)); return 1; }
@@ -136,45 +133,5 @@ int print_compositor_modifiers(void)
 {
     for (int i = 0; i < dmabuf_pairs_n; i++) printf("%s%x:%llx", i ? " " : "", dmabuf_pairs[i].format, (unsigned long long)dmabuf_pairs[i].modifier);
     printf("\n");
-    return dmabuf_pairs_n ? 0 : 1;
-}
-
-/* The machine's GPUs by Vulkan device type, for the CLI's default upscaler (cli/run.cpp): "integrated" only when every GPU is integrated -- a machine
- * with no dedicated GPU (a handheld, a thin laptop, mp100's Vega 8), where SGSR 1 (render-filter fast: one pass) is the cheap default; "discrete" as soon
- * as any dedicated GPU is present, so a hybrid laptop keeps FSR 1. Not matched to the compositor's device: the rule needs only "is there a dedicated GPU
- * worth FSR 1's four passes". "other" (only a CPU or virtual device): FSR 1 keeps. APKLAYER_SHELL_QUERY=devtype on --compositor-gpu; needs no Wayland. */
-int print_compositor_devtype(void)
-{
-#ifdef HAVE_SHARPEN_ZFG
-    void *lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
-    PFN_vkGetInstanceProcAddr gipa = lib ? (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr") : NULL;
-    PFN_vkCreateInstance create = gipa ? (PFN_vkCreateInstance)gipa(NULL, "vkCreateInstance") : NULL;
-    if (create) {
-        VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "apklayer-shell devtype", .apiVersion = VK_API_VERSION_1_0 };
-        VkInstanceCreateInfo ic = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
-        VkInstance inst = VK_NULL_HANDLE;
-        if (create(&ic, NULL, &inst) == VK_SUCCESS) {
-            PFN_vkEnumeratePhysicalDevices enumd = (PFN_vkEnumeratePhysicalDevices)gipa(inst, "vkEnumeratePhysicalDevices");
-            PFN_vkGetPhysicalDeviceProperties getp = (PFN_vkGetPhysicalDeviceProperties)gipa(inst, "vkGetPhysicalDeviceProperties");
-            uint32_t n = 0;
-            VkPhysicalDevice pds[8];
-            if (enumd && getp && enumd(inst, &n, NULL) >= 0) {
-                if (n > 8) n = 8;
-                if (enumd(inst, &n, pds) >= 0) {
-                    int integrated = 0, discrete = 0;
-                    for (uint32_t i = 0; i < n; i++) {
-                        VkPhysicalDeviceProperties pr;
-                        getp(pds[i], &pr);
-                        if (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) discrete = 1;
-                        else if (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) integrated = 1;
-                    }
-                    printf("%s\n", discrete ? "discrete" : integrated ? "integrated" : "other");
-                    return 0;
-                }
-            }
-        }
-    }
-#endif
-    fprintf(stderr, "[shell] cannot read the GPU type (no Vulkan): the CLI keeps FSR 1\n");
-    return 1;  /* the CLI reads a failed query as not-integrated */
+    return dmabuf_pairs_n ? 0 : 3;  /* 3: as above */
 }

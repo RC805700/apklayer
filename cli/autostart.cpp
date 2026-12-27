@@ -1,6 +1,10 @@
 #include "autostart.h"
+#include "unit.h"
+#include "stack.h"
 
 #include <cstdio>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 
 namespace apklayer {
@@ -57,6 +61,15 @@ int systemctl(std::vector<std::string> args) {
 
 bool autostartOn(const Instance& inst) { return exists(join(inst.stateDir, "autostart")); }
 
+bool startAutostartUnit(const Instance& inst) {
+    if (!autostartOn(inst)) return false;
+    int lock = open(join(inst.stateDir, "hub.lock").c_str(), O_RDWR | O_CLOEXEC);
+    bool down = lock < 0 || flock(lock, LOCK_EX | LOCK_NB) == 0;  // free: no hub (`apklayer stop` ended the unit too)
+    if (lock >= 0) close(lock);
+    // without it the hub would run outside the unit until the next login: not restarted after a crash
+    return down && systemctl({"start", unitName(inst.id)}) == 0;
+}
+
 void refreshAutostart(const Layout& l) {
     // a unit of an earlier install whose CLI is gone (the deb replaced by the click) is written again, as refreshDesktops does for launchers;
     // read where the manager usually has it (no systemctl call on every launch), written where it really has it
@@ -77,6 +90,7 @@ int autostartCommand(const Layout& l, const std::vector<std::string>& args) {
     if (state.empty()) { puts(autostartOn(inst) ? "on" : "off"); return 0; }
     if (state != "on" && state != "off") die("instance autostart <id> [on|off]");
     if (state == "on") {
+        unlink(join(inst.stateDir, "idle-stop").c_str());  // the two contradict each other
         makeDirs(unitDir());
         if (!writeFile(join(unitDir(), "apklayer-instance@.service"), unitText(l))) die("cannot write " + join(unitDir(), "apklayer-instance@.service"));
         writeFile(marker, "1\n");
@@ -89,6 +103,31 @@ int autostartCommand(const Layout& l, const std::vector<std::string>& args) {
     systemctl({"disable", unitName(id)});  // the running hub ends when idle (without --now: apps running in it keep running)
     printf("apklayer: instance %s is no longer always on (its hub ends when idle)\n", id.c_str());
     return 0;
+}
+
+// `instance idle-stop <id> [on|off]`: the hub stops the whole instance once no app is open (HubDirectory reads the marker).
+int idleStopCommand(const Layout& l, const std::vector<std::string>& args) {
+    const std::string id = args[0], state = args.size() > 1 ? args[1] : "";
+    Instance inst = Instance::open(l, id);
+    std::string marker = join(inst.stateDir, "idle-stop");
+    if (state.empty()) { puts(exists(marker) ? "on" : "off"); return 0; }
+    if (state != "on" && state != "off") die("instance idle-stop <id> [on|off]");
+    if (state == "off") { unlink(marker.c_str()); return 0; }
+    if (autostartOn(inst)) autostartCommand(l, {id, "off"});
+    writeFile(marker, "1\n");
+    printf("apklayer: instance %s stops when no app is open: no notifications, alarms or background work until you open one again\n", id.c_str());
+    return 0;
+}
+
+void retireUtInstance(const Layout& l) {
+    const std::string old = join(l.stateHome, "apklayer/ut");
+    if (exists(join(old, "autostart"))) {
+        unlink(join(old, "autostart").c_str());
+        systemctl({"disable", unitName("ut")});  // without --now: this process may be that unit's
+        autostartCommand(l, {"default", "on", "--no-start"});
+    }
+    if (currentUnit().rfind("apklayer-instance@", 0) == 0 || !exists(join(old, "stack.pid"))) return;
+    stopStack(l, Instance::open(l, "ut"));  // ends what runs, else only removes the stale pid file
 }
 
 }  // namespace apklayer

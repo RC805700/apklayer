@@ -28,7 +28,7 @@ static const char *const prefixes[] = {
 /* The environment is read once, when this library loads: the path layer runs inside every stat/open, also while another thread's setenv
  * (GeckoView's mozglue sets variables from its own threads) reallocates environ, and a getenv walking the freed array crashed the JVM. */
 static char root_buf[PATH_MAX];
-static const char *inst_env, *own_env, *storage_env = "", *data_env = "", *host_binder_env, *host_hwbinder_env;
+static const char *inst_env, *own_env, *angle_env, *storage_env = "", *data_env = "", *host_binder_env, *host_hwbinder_env;
 static int debug_env;
 static int proc_verdict_cache_env;  /* APKLAYER_PROC_VERDICT_CACHE=on: the verdict for a /proc/<pid> is kept for 2 s while the pid's /proc directory is the same one (apklayer_proc_pid_hidden) */
 static int own_cgroup_cache_env = 1;  /* APKLAYER_PROC_CGROUP_CACHE=off: the own cgroup is read again for every /proc/<pid> probe (apklayer_proc_pid_hidden) */
@@ -50,6 +50,7 @@ __attribute__((constructor)) static void read_env(void)
     host_binder_env = copy_env("APKLAYER_HOST_BINDER", NULL);
     host_hwbinder_env = copy_env("APKLAYER_HOST_HWBINDER", NULL);
     own_env = copy_env("APKLAYER_INSTANCE_ROOT", NULL);
+    angle_env = copy_env("APKLAYER_ANGLE_LIBS", NULL);
     storage_env = copy_env("APKLAYER_STORAGE", "");
     data_env = copy_env("APKLAYER_DATA", "");
     debug_env = getenv("APKLAYER_PATHS_DEBUG") != NULL;
@@ -686,7 +687,7 @@ static int other_package_path(const char *path)
 
 /* apklayer patch (scoped storage, Android 11+): <external>/Android/data/<other> and Android/obb/<other> are the owning package's alone (the FUSE daemon answers
  * ENOENT for the others), also for an app with MANAGE_EXTERNAL_STORAGE. The system's (no own package), MediaProvider, the storage provider and DownloadProvider (it writes a download into the requesting app's
- * Android/data/<pkg>/files) see them. The spellings listed (/storage/emulated/0, /storage/self/primary, /sdcard, /data/media/0 and Android's /mnt/user, /mnt/runtime, /mnt/pass_through forms; ".." and "." are collapsed first) are judged textually, any other path by other_scoped_resolved (relative paths against the cwd, symlinks). A link an earlier process made is found under the external-storage spellings (may_cross_made_link); a name relative to a directory fd by the fd's real path (other_scoped_at). shortcut: a link of an earlier process outside external storage (in the app's own data) is not followed. */
+ * Android/data/<pkg>/files) see them. The spellings listed (/storage/emulated/0, /storage/self/primary, /sdcard, /data/media/0 and Android's /mnt/user, /mnt/runtime, /mnt/pass_through forms; ".." and "." are collapsed first) are judged textually, any other path by other_scoped_resolved (relative paths against the cwd, symlinks). A link an earlier process made is found under the external-storage spellings (may_cross_made_link); a name relative to a directory fd by the fd's real path (other_scoped_at). A link into another package's directory is made with a dead target (apklayer_link_target): the next process follows it from anywhere, as the app's own data. shortcut: a link to a parent (Android/data itself) outside external storage is followed by a later process. */
 static bool mapped_path(char **path);
 static int symlinks_made;
 /* apklayer patch: the links this process made, by their absolute path, so that only a path through one of them is resolved (every process makes a symlink at start-up,
@@ -982,6 +983,7 @@ static bool android_stub_path(char **path)
 }
 
 static bool from_root(const char *r, char **path);
+static int root_has(const char *file);
 
 /* apklayer patch: the path below a /proc/self/root (or /proc/thread-self/root, /proc/<own pid>/root) prefix, "//" collapsed; NULL for any other path. Android's
  * root is the process's own, so "/proc/self/root//data/user/0/<pkg>/files" is "/data/user/0/<pkg>/files": Tencent ACE (PGR) stats both and takes a
@@ -1043,9 +1045,28 @@ static char *collapsed(const char *p)
     return out;
 }
 
+/* apklayer patch: the three ANGLE drivers Android's EGL loader looks for in /system/lib{,64} are this process's package's own (APKLAYER_ANGLE_LIBS, cli/env.cpp), not
+ * a file of the runtime, which other builds share. A library the package lacks falls through to the roots. */
+static bool angle_path(char **path)
+{
+    static const char *const names[] = { "libEGL_angle.so", "libGLESv1_CM_angle.so", "libGLESv2_angle.so" };
+    const char *p = *path;
+    if (!angle_env || !angle_env[0] || strncmp(p, "/system/lib", 11)) return false;
+    const char *abi = p + 8, *name = !strncmp(abi, "lib64/", 6) ? abi + 6 : !strncmp(abi, "lib/", 4) ? abi + 4 : NULL;
+    for (int i = 0; name && i < 3; i++) {
+        char *mapped;
+        if (strcmp(name, names[i])) continue;
+        if (asprintf(&mapped, "%s/%.*segl/%s", angle_env, (int)(name - abi), abi, name) < 0) return false;
+        if (root_has(mapped)) { *path = mapped; return true; }
+        free(mapped);
+        return false;
+    }
+    return false;
+}
+
 static bool mapped_path(char **path)
 {
-    return binder_device(path) || android_stub_path(path) || storage_path(path) || own_data_path(path) || own_apk_path(path) || data_path(path) || linker_path(path);
+    return binder_device(path) || android_stub_path(path) || storage_path(path) || own_data_path(path) || own_apk_path(path) || data_path(path) || angle_path(path) || linker_path(path);
 }
 
 /* Android 10+ (untrusted_app) answers EACCES for /proc/net/unix (also /proc/self/net, /proc/<own pid>/net, /proc/thread-self/net); the x86 guest gets it from
@@ -1063,6 +1084,16 @@ static int proc_net_unix_denied(const char *path)
     if (strcmp(r, "net/unix")) return 0;
     const char *v = getenv("APKLAYER_PROC_VIEW");
     return !(v && !strcmp(v, "host"));
+}
+
+/* The target to store for a new symlink: another package's scoped directory becomes a dead one, so that following the link finds nothing, as on Android, in any later process too. */
+const char *apklayer_link_target(const char *target)
+{
+    if (!target || target[0] != '/') return target;
+    char *flat = collapsed(target);
+    int gone = other_scoped_path(flat ? flat : target);
+    free(flat);
+    return gone ? "/proc/.apklayer-hidden" : target;
 }
 
 bool apklayer_apply_path_overrides(char **path)
@@ -1170,7 +1201,7 @@ static long own_data_spelling(char *buf, long n, long size)
         int m = snprintf(spelled, sizeof spelled, "%s%s", androids[i], o->pkg);
         long rest = n - k;
         if (m < 0 || m + rest > (long)sizeof spelled || m + rest > size) return n;  /* never past the caller's buffer */
-        memcpy(buf + m, buf + k, (size_t)rest);
+        memmove(buf + m, buf + k, (size_t)rest);
         memcpy(buf, spelled, (size_t)m);
         return m + rest;
     }

@@ -3,6 +3,8 @@
 // [--dialog install|instance|prop|uninstall] [--dark|--light] [--click LABEL | --type LABEL=TEXT]... [--wait-refresh N] [--expect LABEL]...] (the screenshot mode: presses the labelled
 // elements, waits for N refreshes when asked (the actions' results), renders once, writes the PNG and exits: the tests' view and input).
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <map>
 #include <png.h>
 
@@ -23,6 +25,7 @@
 #include "addons.h"
 #include "settings.h"
 #include "padnav.h"
+#include "osk.h"
 #ifdef APKLAYER_WLSHELL
 #include "wlshell.h"
 #endif
@@ -35,8 +38,11 @@ using manager::summary;
 namespace {
 
 
-// a stored render-filter value as the buttons name it: FSR 1 ("sharp", also for an empty value and the removed filters nis, sgsr, lanczos, anime4k, auto) or "off"
-std::string filterName(const std::string& v) { return v == "off" || v == "neural" || v == "fast" ? v : "sharp"; }
+// a stored render-filter value as the buttons name it: "neural", "sgsr1" (also for its old name, fast, and the removed filters sharp, nis, sgsr, lanczos, anime4k, auto) or "off" (also when unset: the default)
+std::string framegenName(const std::string& v) { return v.empty() ? "off" : v == "3" || v == "max" ? "4" : v; }  // 3 and max are gone (2026-12-23): where stored they run as 4
+std::string filterName(const std::string& v) { return v.empty() ? "off" : v == "off" || v == "neural" ? v : "sgsr1"; }
+
+std::string ownName(std::string (*name)(const std::string&), const std::string& v) { return v.empty() ? v : name(v); }  // an app's own value: "" follows the instance's
 
 std::string field(const std::vector<std::string>& row, size_t i) { return i < row.size() ? row[i] : ""; }
 
@@ -123,37 +129,15 @@ public:
             if (field(r, 0) == "gles-angle") angleMode = field(r, 3);
             else settings.push_back(r);
         }
-        allApps_.clear();
-        for (const auto& r : s.apps) {
-            AppEntry e{};  // value-initialized: the generated struct leaves its bools uninitialized
-            e.package = slint::SharedString(field(r, 0));
-            e.label = slint::SharedString(field(r, 1));
-            e.version = slint::SharedString(field(r, 2));
-            e.icon = slint::Image::load_from_path(slint::SharedString(field(r, 3) + "/icon.png"));
-            e.running = field(r, 5) == "1";
-            e.system = field(r, 6) == "1";
-            e.in_drawer = field(r, 7) != "0";
-            // the native bridge's apps: the lite-translation switch (bridge/native/native_bridge.c, binary_translation 0008)
-            std::ifstream info(field(r, 3) + "/info.properties");
-            for (std::string line; std::getline(info, line);) if (line.rfind("nativeRoute=bridge-", 0) == 0) e.translated = true;
-            std::string mode, appMode;  // no berberis.mode row (an older root): two-gear
-            for (const auto& p : s.props) {
-                if (field(p, 0) == "berberis.mode") mode = field(p, 1);
-                if (field(p, 0) == "berberis.mode." + field(r, 0)) appMode = field(p, 1);
-            }
-            e.lite = (appMode.empty() ? mode : appMode) == kLiteMode;
-            if (field(r, 0) == current_) b.set_current_app(e);
-            allApps_.push_back(e);
-        }
+        showApps(s.apps, s.props);
         bool found = false;
         for (const auto& r : s.apps) found = found || field(r, 0) == current_;
         if (!found) current_.clear();
         b.set_has_current_app(!current_.empty());
-        applyAppFilter();
         auto instances = std::make_shared<slint::VectorModel<InstanceEntry>>();
-        bool running = false, binder = false;
+        bool running = false, binder = false, idleStop = false;
         for (const auto& r : s.instances) {
-            if (field(r, 0) == cli_.instance) binder = field(r, 2) == "1";
+            if (field(r, 0) == cli_.instance) binder = field(r, 2) == "1", idleStop = field(r, 5) == "1";
             InstanceEntry e;
             e.id = slint::SharedString(field(r, 0));
             e.running = field(r, 1) == "1";
@@ -165,6 +149,7 @@ public:
         }
         b.set_instances(instances);
         b.set_instance_running(running);
+        b.set_idle_stop(idleStop);
         std::string vpn;  // the instance's VPN (an app's VpnService, docs/VPN.md): "<session> (<app>), <all traffic|some routes>"
         for (const auto& r : s.vpn) if (field(r, 0) == "VPN") vpn = field(r, 2) + " (" + field(r, 1) + "), " + field(r, 5);
         b.set_vpn_text(slint::SharedString(vpn));
@@ -185,16 +170,25 @@ public:
         std::string windowMode;
         for (const auto& r : s.settings) if (field(r, 0) == "window-mode") windowMode = field(r, 1);
         b.set_window_mode_setting(slint::SharedString(windowMode));
+        std::string windowOpen;
+        appOpen_.clear();  // window-open.<package>
+        for (const auto& r : s.settings) {
+            if (field(r, 0) == "window-open" && field(r, 1) != "auto") windowOpen = field(r, 1);
+            if (field(r, 0).rfind("window-open.", 0) == 0) appOpen_[field(r, 0).substr(12)] = field(r, 1);
+        }
+        b.set_window_open_setting(slint::SharedString(windowOpen));
+        b.set_app_window_open_setting(slint::SharedString(appOpen_[current_]));
         std::string navbar;
         for (const auto& r : s.settings) if (field(r, 0) == "navbar") navbar = field(r, 1);
         b.set_navbar_setting(slint::SharedString(navbar));
         auto serviceModel = [](const Rows& found) {
-            auto model = std::make_shared<slint::VectorModel<ServiceEntry>>();
-            for (const auto& r : found) model->push_back(ServiceEntry{slint::SharedString(field(r, 0)), slint::SharedString(field(r, 1))});
-            return model;
+            std::vector<ServiceEntry> all;
+            for (const auto& r : found) all.push_back(ServiceEntry{slint::SharedString(field(r, 0)), slint::SharedString(field(r, 1))});
+            return all;
         };
-        b.set_autofill_services(serviceModel(s.autofillServices));
-        b.set_credential_providers(serviceModel(s.credentialProviders));
+        allAutofill_ = serviceModel(s.autofillServices);
+        allCredential_ = serviceModel(s.credentialProviders);
+        applyServiceFilter();
         std::string autofill, credential;
         for (const auto& r : s.settings) { if (field(r, 0) == "autofill-service") autofill = field(r, 1); if (field(r, 0) == "credential-provider") credential = field(r, 1); }
         b.set_autofill_service_setting(slint::SharedString(autofill.substr(0, autofill.find('/'))));
@@ -206,14 +200,22 @@ public:
         for (const auto& r : s.settings) if (field(r, 0).rfind("render-scale.", 0) == 0) appScales_[field(r, 0).substr(13)] = field(r, 1);
         b.set_app_render_scale_setting(slint::SharedString(appScales_[current_]));
         appFilters_.clear();  // render-filter.<package>
-        for (const auto& r : s.settings) if (field(r, 0).rfind("render-filter.", 0) == 0) { std::string f = field(r, 1); appFilters_[field(r, 0).substr(14)] = filterName(f); }
-        b.set_app_render_filter_setting(slint::SharedString(filterName(appFilters_[current_])));
+        for (const auto& r : s.settings) if (field(r, 0).rfind("render-filter.", 0) == 0) { std::string f = field(r, 1); appFilters_[field(r, 0).substr(14)] = f; }
+        b.set_app_render_filter_setting(slint::SharedString(ownName(filterName, appFilters_[current_])));
         appSharp_.clear();  // render-sharpness.<package>
         for (const auto& r : s.settings) if (field(r, 0).rfind("render-sharpness.", 0) == 0) appSharp_[field(r, 0).substr(17)] = field(r, 1);
         b.set_app_render_sharpness_setting(slint::SharedString(appSharp_[current_]));
+        for (const char* key : {"render-scale", "render-filter", "render-sharpness", "framegen"}) {  // the Graphics tab: every app without a value of its own
+            std::string value;
+            for (const auto& r : s.settings) if (field(r, 0) == key) value = field(r, 1);
+            showGraphics(key, value);
+        }
+        appOwn_.clear();  // render-own.<package>
+        for (const auto& r : s.settings) if (field(r, 0).rfind("render-own.", 0) == 0) appOwn_[field(r, 0).substr(11)] = field(r, 1);
+        b.set_app_render_own(appOwn_[current_] == "on");
         appFramegen_.clear();  // framegen.<package>
         for (const auto& r : s.settings) if (field(r, 0).rfind("framegen.", 0) == 0) appFramegen_[field(r, 0).substr(9)] = field(r, 1);
-        b.set_app_framegen_setting(slint::SharedString(appFramegen_[current_].empty() ? "off" : appFramegen_[current_]));
+        b.set_app_framegen_setting(slint::SharedString(ownName(framegenName, appFramegen_[current_])));
         b.set_status(info(s.status));
         auto gpus = std::make_shared<slint::VectorModel<MenuItem>>();
         gpuIds_.clear();
@@ -237,11 +239,8 @@ public:
         }
         b.set_gpus(gpus);
         b.set_gpu_index(chosen);
-        bool nvidiaSelected = false;
-        for (const auto& r : s.gpus)
-            if (field(r, 0) != "id" && field(r, 5) == "yes" && field(r, 3).rfind("10de:", 0) == 0) nvidiaSelected = true;
         b.set_gles_angle_mode(slint::SharedString(angleMode));
-        b.set_gles_angle_enabled(angleMode == "on" || (angleMode == "auto" && nvidiaSelected));
+        b.set_gles_angle_enabled(angleMode == "on");
         bool kernel = false;
         std::string setup;
         for (const auto& r : s.binder) {  // binder <kind> <from>; kernel ready | kernel missing <command>
@@ -268,10 +267,13 @@ public:
     }
 
     std::map<std::string, std::string> appModes_;
+    std::map<std::string, std::string> appOpen_;
     std::map<std::string, std::string> appScales_;  // render-scale.<package>
     std::map<std::string, std::string> appFilters_;  // render-filter.<package>
     std::map<std::string, std::string> appSharp_;    // render-sharpness.<package>
-    std::map<std::string, std::string> appFramegen_; // framegen.<package> ("" / "off" off, else "2"/"3"/"4"/"max")
+    std::map<std::string, std::string> appFramegen_; // framegen.<package> ("" the instance's, "off", "2"/"4"/"6"; an old "3"/"max" is shown as "4")
+    std::map<std::string, std::string> appOwn_;      // render-own.<package> ("on": the app's own values above are used)
+    int globalScale_ = 100;  // the instance's render-scale
     std::map<std::string, std::pair<int, int>> windowPx_;  // the app's window pixels at its last start (`app <package> resolution`)
     std::function<void()> applied;  // the screenshot mode's event: a refresh begun after the scripted input reached the window
     std::function<void()> previewed;  // and --wait-preview's: the install dialog's preview is shown (or failed)
@@ -279,6 +281,11 @@ public:
     int started = 0, floor = 0;  // refreshes begun; those begun before the input (floor) are not the input's result (a load still running at start came back first)
 
     void refresh() {
+        // the first load waits for every CLI call (a cold one takes long): the list alone comes first
+        if (!ui_->global<Backend>().get_apps_loaded())
+            later([cli = cli_] { return cli.run({"list", "--tsv"}); }, [this](const Result& r) {
+                if (r.status == 0 && !ui_->global<Backend>().get_apps_loaded()) showApps(manager::parseRows(r.out), {});
+            });
         later([cli = cli_, current = current_] { return load(cli, current); }, [this, n = ++started](const Snapshot& s) { apply(s); if (applied && n > floor) applied(); });
     }
     void refreshNow() { apply(load(cli_, current_)); }  // the screenshot mode: everything in place before the first frame
@@ -310,6 +317,34 @@ public:
     }
 
 private:
+    void showApps(const manager::Rows& rows, const manager::Rows& props) {
+        auto& b = ui_->global<Backend>();
+        allApps_.clear();
+        for (const auto& r : rows) {
+            AppEntry e{};  // value-initialized: the generated struct leaves its bools uninitialized
+            e.package = slint::SharedString(field(r, 0));
+            e.label = slint::SharedString(field(r, 1));
+            e.version = slint::SharedString(field(r, 2));
+            e.icon = slint::Image::load_from_path(slint::SharedString(field(r, 3) + "/icon.png"));
+            e.running = field(r, 5) == "1";
+            e.system = field(r, 6) == "1";
+            e.in_drawer = field(r, 7) != "0";
+            // the native bridge's apps: the lite-translation switch (bridge/native/native_bridge.c, binary_translation 0008)
+            std::ifstream info(field(r, 3) + "/info.properties");
+            for (std::string line; std::getline(info, line);) if (line.rfind("nativeRoute=bridge-", 0) == 0) e.translated = true;
+            std::string mode, appMode;  // no berberis.mode row (an older root): two-gear
+            for (const auto& p : props) {
+                if (field(p, 0) == "berberis.mode") mode = field(p, 1);
+                if (field(p, 0) == "berberis.mode." + field(r, 0)) appMode = field(p, 1);
+            }
+            e.lite = (appMode.empty() ? mode : appMode) == kLiteMode;
+            if (field(r, 0) == current_) b.set_current_app(e);
+            allApps_.push_back(e);
+        }
+        applyAppFilter();
+        b.set_apps_loaded(true);
+    }
+
     // the Apps list: the user's filters (Installed, System, the search text) over every app, so a page of it is complete
     void applyAppFilter() {
         auto& b = ui_->global<Backend>();
@@ -321,6 +356,21 @@ private:
         b.set_apps(apps);
     }
     std::vector<AppEntry> allApps_;
+    // the Autofill tab's two lists, filtered by its search text (the label or the package)
+    void applyServiceFilter() {
+        auto& b = ui_->global<Backend>();
+        auto lower = [](std::string t) { for (auto& c : t) c = static_cast<char>(tolower(static_cast<unsigned char>(c))); return t; };
+        std::string q = lower(std::string(b.get_service_query()));
+        auto filtered = [&](const std::vector<ServiceEntry>& all) {
+            auto m = std::make_shared<slint::VectorModel<ServiceEntry>>();
+            for (const auto& e : all)
+                if (q.empty() || lower(std::string(e.label) + " " + std::string(e.package)).find(q) != std::string::npos) m->push_back(e);
+            return m;
+        };
+        b.set_autofill_services(filtered(allAutofill_));
+        b.set_credential_providers(filtered(allCredential_));
+    }
+    std::vector<ServiceEntry> allAutofill_, allCredential_;
 
     static std::shared_ptr<slint::VectorModel<InfoEntry>> info(const Rows& rows) {
         auto m = std::make_shared<slint::VectorModel<InfoEntry>>();
@@ -370,9 +420,21 @@ private:
     }
 
     // the render scale card: the window's pixels at the app's last start and what a fullscreen game renders at with the scale chosen
+    // one setting of the instance's Graphics tab as stored ("": its default)
+    void showGraphics(const std::string& key, const std::string& value) {
+        auto& b = ui_->global<Backend>();
+        if (key == "render-scale") {
+            globalScale_ = value.empty() ? 100 : std::clamp(std::atoi(value.c_str()), 30, 200);
+            b.set_render_scale_pct((float)globalScale_);
+            showResolution();
+        } else if (key == "render-filter") b.set_render_filter_setting(slint::SharedString(filterName(value)));
+        else if (key == "render-sharpness") b.set_render_sharpness_setting(slint::SharedString(value == "medium" ? "" : value));
+        else if (key == "framegen") b.set_framegen_setting(slint::SharedString(framegenName(value)));
+    }
+
     void showResolution(int preview = -1) {
         auto [w, h] = windowPx_[current_];
-        int pct = preview > 0 ? preview : appScales_[current_].empty() ? 100 : std::atoi(appScales_[current_].c_str());
+        int pct = preview > 0 ? preview : appScales_[current_].empty() ? globalScale_ : std::atoi(appScales_[current_].c_str());
         int minPct = 30;  // the minimum for every filter (the run reads a lower value as 30)
         ui_->global<Backend>().set_render_scale_min((float)minPct);
         pct = std::max(pct, minPct);
@@ -628,14 +690,16 @@ private:
             std::string p(pkg);
             message("Starting " + p);
             auto weak = slint::ComponentWeakHandle<AppWindow>(ui_);
+            auto why = std::make_shared<std::string>();  // the CLI's own last line, shown when the launch fails (both callbacks: one reader thread)
             cli_.launch(p,
-                [this, weak](const std::string& line) {
+                [this, weak, why](const std::string& line) {
+                    if (line.rfind("apklayer: ", 0) == 0) *why = line.substr(10);
                     if (line.find("app jvm spawned") != std::string::npos) slint::invoke_from_event_loop([this, weak] { if (weak.lock()) refresh(); });
                 },
-                [this, weak, p](int status) {
-                    slint::invoke_from_event_loop([this, weak, p, status] {
+                [this, weak, p, why](int status) {
+                    slint::invoke_from_event_loop([this, weak, p, status, why = *why] {
                         if (!weak.lock()) return;
-                        if (status != 0 && status != 128 + 15) message(p + " ended with status " + std::to_string(status));
+                        if (status != 0 && status != 128 + 15) message(why.empty() ? p + " ended with status " + std::to_string(status) : why);
                         refresh();
                     });
                 });
@@ -666,6 +730,7 @@ private:
             action("Saving", manager::configArgs(std::string(pkg), std::string(key), std::string(value)));
         });
         b.on_apps_filter_changed([this] { applyAppFilter(); });
+        b.on_service_filter_changed([this] { applyServiceFilter(); });
         b.on_select_app([this](slint::SharedString pkg) {
             current_ = std::string(pkg);
             auto& b = ui_->global<Backend>();
@@ -673,10 +738,12 @@ private:
                 if (auto e = b.get_apps()->row_data(i); e && e->package == pkg) b.set_current_app(*e);
             b.set_has_current_app(true);
             b.set_app_window_mode_setting(slint::SharedString(appModes_[current_]));
+            b.set_app_window_open_setting(slint::SharedString(appOpen_[current_]));
             b.set_app_render_scale_setting(slint::SharedString(appScales_[current_]));
-            b.set_app_render_filter_setting(slint::SharedString(filterName(appFilters_[current_])));
+            b.set_app_render_filter_setting(slint::SharedString(ownName(filterName, appFilters_[current_])));
             b.set_app_render_sharpness_setting(slint::SharedString(appSharp_[current_]));
-            b.set_app_framegen_setting(slint::SharedString(appFramegen_[current_].empty() ? "off" : appFramegen_[current_]));
+            b.set_app_framegen_setting(slint::SharedString(ownName(framegenName, appFramegen_[current_])));
+            b.set_app_render_own(appOwn_[current_] == "on");
             showDetail({});
             later([cli = cli_, p = current_] { return loadDetail(cli, p); }, [this, p = current_](const Detail& d) {
                 if (p != current_) return;
@@ -706,6 +773,16 @@ private:
             if (std::string(id) == cli_.instance) { cli_.instance = defaultInstance(cli_); ui_->global<Backend>().set_instance(slint::SharedString(cli_.instance)); }
             action("Removing instance", {"instance", "remove", std::string(id)});
         });
+        b.on_wipe_instance([this](slint::SharedString id) {
+            auto instances = ui_->global<Backend>().get_instances();
+            bool alwaysOn = false;
+            for (size_t i = 0; i < instances->row_count(); i++)
+                if (auto e = instances->row_data(i); e && e->id == id) alwaysOn = e->autostart;
+            // the wipe stops it: an always-on one comes back up, as after an update
+            std::function<void()> after;
+            if (alwaysOn) after = [cli = cli_, one = std::string(id)] { cli.run({"instance", "autostart", one, "on"}); };
+            action("Wiping instance data", {"instance", "wipe", std::string(id)}, "", after);
+        });
         b.on_setup_binder([this](slint::SharedString id) {
             if (root_.empty()) { message("The setup script is not found beside the CLI"); return; }
             // binderfs devices need root: polkit asks the desktop user for the password (pkexec), the command is in the dialog otherwise. Ubuntu Touch
@@ -726,6 +803,7 @@ private:
                       refresh();
                   });
         });
+        b.on_set_idle_stop([this](bool on) { action(on ? "Turning it off when idle" : "Keeping it on", {"instance", "idle-stop", cli_.instance, on ? "on" : "off"}); });
         b.on_set_autostart([this](slint::SharedString id, bool on) { action(on ? "Turning always-on mode on" : "Turning always-on mode off", {"instance", "autostart", std::string(id), on ? "on" : "off"}, std::string(id)); });
         b.on_disconnect_vpn([this] { action("Disconnecting the VPN", {"vpn", "disconnect"}); });
         b.on_stop_instance([this](slint::SharedString id) { action("Stopping the instance", {"stop"}, std::string(id)); });
@@ -751,11 +829,14 @@ private:
         b.on_unset_prop([this](slint::SharedString k) { action("Saving", {"prop", "unset", std::string(k)}); });
         b.on_preview_render_scale([this](int pct) { showResolution(pct); });
         b.on_set_setting([this](slint::SharedString k, slint::SharedString v) {
+            if (std::string(k).rfind("window-open.", 0) == 0) ui_->global<Backend>().set_app_window_open_setting(v);
             if (std::string(k).rfind("window-mode.", 0) == 0) ui_->global<Backend>().set_app_window_mode_setting(v);
-            if (std::string(k).rfind("render-filter.", 0) == 0) { appFilters_[std::string(k).substr(14)] = filterName(std::string(v)); ui_->global<Backend>().set_app_render_filter_setting(slint::SharedString(filterName(std::string(v)))); showResolution(); }
+            if (std::string(k).rfind("render-filter.", 0) == 0) { appFilters_[std::string(k).substr(14)] = std::string(v); ui_->global<Backend>().set_app_render_filter_setting(v); }
             if (std::string(k).rfind("render-sharpness.", 0) == 0) { appSharp_[std::string(k).substr(17)] = std::string(v); ui_->global<Backend>().set_app_render_sharpness_setting(v); }
-            if (std::string(k).rfind("framegen.", 0) == 0) { appFramegen_[std::string(k).substr(9)] = std::string(v); ui_->global<Backend>().set_app_framegen_setting(slint::SharedString(std::string(v).empty() ? "off" : std::string(v))); }
+            if (std::string(k).rfind("framegen.", 0) == 0) { appFramegen_[std::string(k).substr(9)] = std::string(v); ui_->global<Backend>().set_app_framegen_setting(v); }
+            if (std::string(k).rfind("render-own.", 0) == 0) { appOwn_[std::string(k).substr(11)] = std::string(v); ui_->global<Backend>().set_app_render_own(v == "on"); }
             if (std::string(k).rfind("render-scale.", 0) == 0) { appScales_[std::string(k).substr(13)] = std::string(v); ui_->global<Backend>().set_app_render_scale_setting(v); showResolution(); }
+            showGraphics(std::string(k), std::string(v));
             if (v.empty()) action("Saving", {"settings", "unset", std::string(k)});
             else action("Saving", {"settings", "set", std::string(k), std::string(v)});
         });
@@ -787,6 +868,9 @@ bool writePng(const std::string& path, const slint::SharedPixelBuffer<slint::Rgb
 static void lomiriScale() {
     const char* grid = getenv("GRID_UNIT_PX");
     double scale = grid ? atof(grid) / 8 : 0;
+    // the GL renderer (libhybris EGL on Halium: any Halium phone, /android) draws no frame after a turn of the phone and the window stays at its old
+    // size, and crashes inside a MediaTek phone's vendor layer (libGLES_meow); SLINT_BACKEND wins
+    if (grid || access("/android/system", F_OK) == 0) setenv("SLINT_BACKEND", "winit-software", 0);
     if (getenv("SLINT_SCALE_FACTOR") || scale <= 1) return;
     char text[32];
     snprintf(text, sizeof text, "%.3f", scale);
@@ -837,12 +921,58 @@ int main(int argc, char** argv) {
     auto ui = AppWindow::create();
     ui->set_frameless(getenv("GRID_UNIT_PX") != nullptr);  // Lomiri (lomiriScale)
     Manager m(ui, cli);
+    ui->global<Backend>().on_text_focus([w = slint::ComponentWeakHandle(ui)](bool focused) {
+        if (auto u = w.lock())
+            manager::osk::focus((*u)->window(), focused, [w] {
+                if (auto u = w.lock()) { auto& b = (*u)->global<Backend>(); b.set_keyboard_dismissed(b.get_keyboard_dismissed() + 1); }
+            });
+    });
+    // a window much bigger than 1920x1080 dp (a 4K monitor at 100 %) zooms: the scale factor grows so that it stays 1920x1080 or more in dp, at most 3x.
+    // base is the desktop's own scale (taken whenever the system, not this code, changed it), so a 200 % desktop is not scaled twice.
+    ui->global<Backend>().on_window_size([w = slint::ComponentWeakHandle(ui), base = 0.f, mine = 0.f, busy = false](float pw, float ph) mutable {
+        auto u = w.lock();
+        if (!u || busy || pw < 1 || ph < 1) return;
+        float now = (*u)->window().scale_factor();
+        if (getenv("APKLAYER_ZOOM_DEBUG")) fprintf(stderr, "window-size %.0fx%.0f scale %.2f base %.2f mine %.2f\n", pw, ph, now, base, mine);
+        if (std::abs(now - mine) > 0.01f) base = now;
+        float zoom = std::clamp(std::min(pw / base / 1920.f, ph / base / 1080.f), 1.f, 3.f);
+        if (zoom < 1.05f) zoom = 1.f;
+        // a fractional scale can lose a pixel in Slint's px -> dp -> px (2.625: 1017 px are painted as 1016, the last row keeps the frame before
+        // a turn): the next scale up that keeps both sides
+        auto lossy = [](float px, float s) { return std::floor(std::round(px) / s * s) < std::round(px); };
+        mine = base * zoom;
+        for (int i = 0; i < 1000 && (lossy(pw, mine) || lossy(ph, mine)); i++) mine = std::nextafter(mine, 100.f);
+        if (mine != now) {  // the window keeps its pixels: its dp size follows
+            // later, not inside the property change that reported the size (the items of the first frame are not all laid out yet)
+            slint::Timer::single_shot(std::chrono::milliseconds(1), [w, mine, pw, ph, &busy] {
+                auto u = w.lock();
+                if (!u) return;
+                busy = true;  // (the size callbacks of these two events see half-way values)
+                (*u)->window().dispatch_scale_factor_change_event(mine);
+                (*u)->window().dispatch_resize_event(slint::LogicalSize({std::round(pw) / mine, std::round(ph) / mine}));
+                busy = false;
+            });
+        }
+    });
     if (width > 0 && height > 0) ui->window().set_size(slint::LogicalSize({static_cast<float>(width), static_cast<float>(height)}));
     ui->set_page(page);
     m.setup().firstRun(firstRun);
     if (shot.empty()) {
         // Lomiri keeps a window at the size it asks for (1024x720 dp: wider than a phone, not as high): maximized, it gets the screen's, also turned
-        if (getenv("GRID_UNIT_PX")) ui->window().set_maximized(true);
+        if (getenv("GRID_UNIT_PX")) {
+            ui->window().set_maximized(true);
+            // the first start after a click update can end at the preferred size (app.slint), wider than the phone: ask again
+            for (int after : {1500, 6000})
+                slint::Timer::single_shot(std::chrono::milliseconds(after), [w = slint::ComponentWeakHandle(ui)] {
+                    auto u = w.lock();
+                    if (!u) return;
+                    auto s = (*u)->window().size();
+                    float scale = (*u)->window().scale_factor();
+                    if (std::abs(s.width / scale - 1024) > 1 || std::abs(s.height / scale - 720) > 1) return;
+                    (*u)->window().set_maximized(false);
+                    (*u)->window().set_maximized(true);
+                });
+        }
         m.refresh();
         m.setup().check(false);
         if (share) { ui->invoke_show_dialog("install"); m.chooseApk("import"); }

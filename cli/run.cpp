@@ -1,12 +1,15 @@
 #include "run.h"
 #include "adb.h"
 #include "apps.h"
+#include "autostart.h"
 
 #include "config.h"
+#include "game_memory.h"
 #include "gamemode.h"
 #include "gpus.h"
 #include "logs.h"
 #include "manage.h"
+#include "nested.h"
 #include "sandbox.h"
 #include "jit.h"
 #include "spare.h"
@@ -116,6 +119,12 @@ std::string windowLaunch(const Layout& l, const Instance& inst, const std::strin
     return found;
 }
 
+// The display's density, which an app may read or copy before its window is configured (HostConfiguration.initialQualifiers). After ensureStack: the
+// stack writes it as it loads its properties (cli/stack.cpp), so an instance's first launch, or the first on another display, has it too.
+void addDensity(const Instance& inst, std::vector<std::string>& jvm) {
+    if (std::string density = property(join(inst.root, "display.prop"), "ro.sf.lcd_density"); !density.empty()) jvm.push_back("-Dapklayer.density=" + density);
+}
+
 // The JVM options that make a host JVM this package's process (its data, uid, library dir), then its APK and classes jar: an app launch and a component
 // host start with them; the instance's spare takes them with its launch (cli/spare.cpp).
 std::vector<std::string> packageJvmArgs(const Layout& l, const Instance& inst, const std::string& package) {
@@ -205,6 +214,7 @@ bool openStackGate(const Layout& l, const Instance& inst, const NativeEnv& ne, i
 
 int runApp(const Layout& l, const Instance& inst, const std::string& package, RunMode mode) {
     applySettings(package);  // the app's own settings over the global ones (cli/config.cpp)
+    if (std::string error = displayError(l); !error.empty()) die(error);
     std::vector<std::string> own = packageJvmArgs(l, inst, package);
     std::vector<std::string> files(own.end() - 2, own.end());  // the APK and classes jar: Main's arguments
     own.resize(own.size() - files.size());
@@ -222,6 +232,7 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
     if (!ensureStack(l, inst, early)) return 1;
     early = early && !stackReady(l, ne);
     trace(early ? "stack loaded" : "stack ready");
+    addDensity(inst, own);
     if (getenv("APKLAYER_GAMEMODE")) ne.env["APKLAYER_GAMEMODE"] = "1";  // read by the shell at its start (bridge/shell/window.c)
     if (!ensureShell(l, inst, ne)) return 1;
     if (mode == RunMode::App && !getenv("GAMESCOPE_WAYLAND_DISPLAY")) shellGameMode(l.shellSocket(), getenv("APKLAYER_GAMEMODE") != nullptr);  // also a shell that started before this launch
@@ -232,7 +243,8 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
         teeLaunchOutput(inst, process.empty() ? package : process);
         own.push_back("-Dapklayer.applog=" + appLogPath(inst, process.empty() ? package : process));
     }
-    if (mode == RunMode::App) {
+    int game = mode == RunMode::App && isGame(l, package) ? holdGame(inst) : -1;  // before the hub, whose start asks for a spare
+    if (mode == RunMode::App && !startAutostartUnit(inst)) {
         // the hub's JVM boots alongside the app's instead of after its Application.onCreate (HubStartup then finds it); an `apklayer hub` that finds
         // hub.lock taken (the hub is up) returns at once
         Spawn hub;
@@ -285,17 +297,22 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
         if (!exists(join(l.androidLibs, "libapklayer_vdisplay.so"))) die("the runtime needs libapklayer_vdisplay.so (the primary display is headless)");
         std::string title = windowTitle(inst, std::to_string(self), package);
         {   // the window style (`apklayer settings`: window-mode, the app's own window-mode.<package> first), so the window is created in it; changes reach it live (the hub)
-            std::string general, specific;
+            std::string general, specific, open, openOwn;  // open: how the window opens (window-open, the app's own window-open.<package> first), read at the app's start only
             for (const std::string& line : split(readFile(join(inst.root, "settings")).value_or(""), '\n')) {
                 size_t eq = line.find('=');
                 if (eq == std::string::npos) continue;
                 if (line.compare(0, eq, "window-mode") == 0) general = line.substr(eq + 1);
                 else if (line.compare(0, eq, "window-mode." + package) == 0) specific = line.substr(eq + 1);
+                else if (line.compare(0, eq, "window-open") == 0) open = line.substr(eq + 1);
+                else if (line.compare(0, eq, "window-open." + package) == 0) openOwn = line.substr(eq + 1);
             }
             if (!specific.empty() || !general.empty()) ne.env["APKLAYER_WINDOW_MODE"] = nj.env["APKLAYER_WINDOW_MODE"] = specific.empty() ? general : specific;
-            std::string scale, scaleOwn, filter, filterOwn, shS, shOwn, fgS, fgOwn;  // render-filter (sharp|off, the app's own render-filter.<package> first): the shell's upscale pass  // the render scale (render-scale, the app's own render-scale.<package> first): a fullscreen game's share of the window's pixels  // framegen (off|2|3|4, the app's own framegen.<package> first): the shell's frame generation
+            ne.env["APKLAYER_WINDOW_OPEN"] = nj.env["APKLAYER_WINDOW_OPEN"] = !openOwn.empty() ? openOwn : !open.empty() ? open : "auto";  // always: not the one of the app that started this one
+            std::string scale, scaleOwn, filter, filterOwn, shS, shOwn, fgS, fgOwn;  // render-filter (sgsr1|neural|off, the app's own render-filter.<package> first): the shell's upscale pass  // the render scale (render-scale, the app's own render-scale.<package> first): a fullscreen game's share of the window's pixels  // framegen (off|2|4|6, the app's own framegen.<package> first): the shell's frame generation
+            bool own = false;  // render-own.<package> (off by default: owner, 2026-12-23): the app's own values below are used
             for (const std::string& line : split(readFile(join(inst.root, "settings")).value_or(""), '\n')) {  // the navigation bar on desktop windows (navbar auto|on|off)
                 if (line.compare(0, 7, "navbar=") == 0) ne.env["APKLAYER_NAVBAR"] = nj.env["APKLAYER_NAVBAR"] = line.substr(7);
+                if (line == "render-own." + package + "=on") own = true;
                 if (line.compare(0, 13, "render-scale=") == 0) scale = line.substr(13);
                 else if (line.compare(0, 14 + package.size(), "render-scale." + package + "=") == 0) scaleOwn = line.substr(14 + package.size());
                 if (line.compare(0, 14, "render-filter=") == 0) filter = line.substr(14);
@@ -305,15 +322,16 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
                 if (line.compare(0, 9, "framegen=") == 0) fgS = line.substr(9);
                 else if (line.compare(0, 10 + package.size(), "framegen." + package + "=") == 0) fgOwn = line.substr(10 + package.size());
             }
+            if (!own) { scaleOwn.clear(); filterOwn.clear(); shOwn.clear(); fgOwn.clear(); }
             if (!scaleOwn.empty() || !scale.empty()) ne.env["APKLAYER_RENDER_SCALE"] = nj.env["APKLAYER_RENDER_SCALE"] = scaleOwn.empty() ? scale : scaleOwn;
             std::string chosen = filterOwn.empty() ? filter : filterOwn;
             if (!shOwn.empty() || !shS.empty()) ne.env["APKLAYER_RENDER_SHARPNESS"] = nj.env["APKLAYER_RENDER_SHARPNESS"] = shOwn.empty() ? shS : shOwn;
-            { std::string fg = fgOwn.empty() ? fgS : fgOwn; if (!fg.empty() && fg != "off") ne.env["APKLAYER_FRAMEGEN"] = nj.env["APKLAYER_FRAMEGEN"] = fg; }
-            if (chosen == "sgsr1") chosen = "fast";  // sgsr1 is the user-facing name of the one-pass SGSR 1 filter; the HAL's APKLAYER_RENDER_FILTER value stays "fast" (display.c, bit 19), and "fast" keeps working as the old name
-            if (chosen.empty()) chosen = compositorIntegrated(l) ? "fast" : "sharp";  // default: SGSR 1 (one pass) with no dedicated GPU, FSR 1 (four) otherwise
-            else if (chosen != "off" && chosen != "neural" && chosen != "fast") chosen = "sharp";  // the removed filters (nis, sgsr, lanczos, anime4k, auto) read as FSR 1
+            { std::string fg = fgOwn.empty() ? fgS : fgOwn; if (fg == "3" || fg == "max") fg = "4";  /* gone from the choices (2026-12-23), still stored for some apps */ if (!fg.empty() && fg != "off") ne.env["APKLAYER_FRAMEGEN"] = nj.env["APKLAYER_FRAMEGEN"] = fg; }
+            if (chosen.empty()) chosen = "off";  // default: no upscaling and no sharpening, the compositor stretches a scaled window (owner, 2026-12-22)
+            else if (chosen != "off" && chosen != "neural") chosen = "fast";  // sgsr1, "fast" in the HAL's APKLAYER_RENDER_FILTER (display.c); the old values (fast, sharp, nis, sgsr, lanczos, anime4k, auto) read as sgsr1
             ne.env["APKLAYER_RENDER_FILTER"] = nj.env["APKLAYER_RENDER_FILTER"] = chosen;
-            {  // the render scale's minimum is 30 for every filter (FSR 1, neural, off)
+            if (mode == RunMode::App && ne.env.count("APKLAYER_FRAMEGEN")) shellPrepare(appShell.empty() ? l.shellSocket() : appShell, chosen == "neural");
+            {  // the render scale's minimum is 30 for every filter (SGSR 1, neural, off)
                 std::string rs = scaleOwn.empty() ? scale : scaleOwn;
                 int pct = rs.empty() ? 100 : std::atoi(rs.c_str());
                 if (pct > 0 && pct < 30) ne.env["APKLAYER_RENDER_SCALE"] = nj.env["APKLAYER_RENDER_SCALE"] = "30";
@@ -353,7 +371,7 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
     app.blockSigpipe = true;
     if (sandboxOn()) sandboxSpawn(l, inst, app, package);  // the JVM as the app's own uid in its own view (cli/sandbox.cpp)
     if (jvmPid <= 0 && started[1] >= 0) { fcntl(started[1], F_SETFD, 0); app.env["APKLAYER_STARTED_FD"] = std::to_string(started[1]); }
-    if (started[0] >= 0) { startAppSpare(l, inst, started[0], sandboxPackage); close(started[0]); }
+    if (started[0] >= 0) { if (!gameRunning(inst)) startAppSpare(l, inst, started[0], sandboxPackage); close(started[0]); }
     if (mode == RunMode::Component && jvmPid <= 0) {
         // a cold service host has no window sink to clean up: become the JVM, so the launcher dies exactly when the host does (the hub restarts
         // a killed host as soon as its launcher is gone)
@@ -383,6 +401,7 @@ int runApp(const Layout& l, const Instance& inst, const std::string& package, Ru
     }
     unlink(record.c_str());
     if (vdisplay > 0) kill(vdisplay, SIGTERM);
+    if (game >= 0) { close(game); if (!sandboxOn()) wakeAppSpare(l, inst); }  // the spare the game's start did not leave behind (a sandboxed one is its package's)
     if (!appShell.empty()) unlink(appShell.c_str());  // the shell itself ends with this process (its parent)
     return status;
 }
@@ -443,6 +462,7 @@ int runHub(const Layout& l, const Instance& inst) {
     if (early) jvm.push_back(stackGate(gate));
     // uid 1000: the hub is the instance's system_server, also as the uid its oneway calls carry (HubProviders.check)
     jvm.insert(jvm.end(), {"-Dapklayer.uid=1000", "-Dapklayer.apps=" + l.appsDir, "-Dapklayer.cli=" + l.cliBinary()});
+    addDensity(inst, jvm);
     for (const std::string& o : split(getenvOr("APKLAYER_JOPTS", ""), ' ')) if (o.rfind("-Dapklayer.perf", 0) == 0) jvm.push_back(o);  // the hub's own start-up marks (startup-timeline.py)
     // SettingsProvider is system_server's own (android:process="system"): it runs in the hub's JVM, as on a device, not in a JVM of its own (docs/history/PLAN-2026-11-10.md
     // "app start speed on phones" 8). Its data and package as for its own process, the hub's uid. Under the sandbox it keeps its own host (its app uid's files).

@@ -4,6 +4,7 @@
 #include "env.h"
 #include "sandbox.h"
 
+#include <ctime>
 #include <fcntl.h>
 #include <glob.h>
 #include <sys/file.h>
@@ -90,7 +91,9 @@ void cdsArgs(const Layout& l, const Instance& inst, std::vector<std::string>& a)
     std::string dir = sandboxOn() ? join(inst.stateDir, "cds") : join(getenvOr("XDG_CACHE_HOME", join(homeDir(), ".cache")), "apklayer/cds");
     std::string jsa = join(dir, name);
     const bool hasArchive = exists(jsa);
-    bool preferArchiveAddress = !aot && hasArchive;
+    // at the address it was written for, the AOT cache too: relocated (the default since JDK 17) its ~75 MB of read-only pages are written and each JVM's
+    // own (2026-12-23, x86_64, JDK 25: ~90 MB private per JVM against ~30); the JVM relocates it still when that address is taken
+    bool preferArchiveAddress = hasArchive;
 #if defined(__x86_64__)
     // HotSpot can relocate the archive and its 1 GiB class space into Berberis's MAP_32BIT range.
     // Try the address recorded in the archive first, including for the default archive on cold starts.
@@ -100,8 +103,24 @@ void cdsArgs(const Layout& l, const Instance& inst, std::vector<std::string>& a)
     if (aot) {
         if (hasArchive) {
             a.push_back("-XX:AOTCache=" + jsa);
-            glob_t old{};  // the configurations of the JVMs that recorded and ended after the cache was made
-            if (glob((jsa + "conf.*").c_str(), 0, nullptr, &old) == 0) for (size_t i = 0; i < old.gl_pathc; i++) unlink(old.gl_pathv[i]);
+            // the configurations of the JVMs that recorded and ended after the cache was made; an earlier runtime's too (nothing records once a cache
+            // exists, so cli/spare.cpp's cleanup no longer runs), after ten minutes: its create may still be reading one
+            glob_t old{};
+            if (glob((dir + "/*.aotconf.*").c_str(), 0, nullptr, &old) == 0)
+                for (size_t i = 0; i < old.gl_pathc; i++) {
+                    struct stat st{};
+                    bool own = std::string(old.gl_pathv[i]).rfind(jsa + "conf.", 0) == 0;
+                    if (own || (stat(old.gl_pathv[i], &st) == 0 && time(nullptr) - st.st_mtime >= 600)) unlink(old.gl_pathv[i]);
+                }
+            globfree(&old);
+            // another runtime's or build's cache: a second install beside this one keeps its own for as long as it is used (each launch marks its cache),
+            // an updated runtime's old one goes after three days
+            utimensat(AT_FDCWD, jsa.c_str(), nullptr, 0);
+            if (glob((dir + "/*.aot").c_str(), 0, nullptr, &old) == 0)
+                for (size_t i = 0; i < old.gl_pathc; i++) {
+                    struct stat st{};
+                    if (old.gl_pathv[i] != jsa && stat(old.gl_pathv[i], &st) == 0 && time(nullptr) - st.st_mtime >= 3 * 86400) unlink(old.gl_pathv[i]);
+                }
             globfree(&old);
         } else {  // no cache yet: only the idle spare records and trains (cli/spare.cpp runAppSpare adds the recording, CdsDump.trainSpare), never a user's launch
             makeDirs(dirName(jsa));
@@ -109,8 +128,7 @@ void cdsArgs(const Layout& l, const Instance& inst, std::vector<std::string>& a)
         }
         return;
     }
-    // at the address it was written for, as JDKs before 20 did: relocated (21's default) its pages are each JVM's own, ~25 MB more per JVM than no
-    // archive (instance PSS on UTM: 2237 MB without, 2329 relocated, 2197 here); the JVM relocates it still when that address is taken
+    // JDK 21, instance PSS on UTM: 2237 MB without an archive, 2329 relocated, 2197 at its own address (above)
     if (hasArchive) a.push_back("-XX:SharedArchiveFile=" + jsa);
     else a.insert(a.end(), {"-XX:+RecordDynamicDumpInfo", "-Dapklayer.cdsdump=" + jsa});
 }

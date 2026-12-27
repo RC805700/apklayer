@@ -1,5 +1,7 @@
 # Halium devices: survey and the host binder context
 
+The default instance is `default`, as everywhere. Up to 0.5.25 it was `ut` on a phone: that data stays in `~/.local/share/apklayer/ut` and is used as `default`; `--instance ut` still names it. Below, older entries say `ut`.
+
 Plan: `docs/history/PLAN-2026-11-10.md` "Plan: hardware providers" (steps d and e). On Halium the sensors come through sensorfw and location through GeoClue (Sailfish) or Lomiri's location service; the host binder context carries the vibrator,
 camera and media (codecs) HALs. Listing services (lshal, service list) is fine.
 
@@ -228,13 +230,13 @@ always-on unit and the runtime's links name `.../apklayer.erfanoabdi/current/...
 gone (the deb's, before the switch) is written again by the next `run` or `list` (the manager runs `list`).
 
 From the deb to the click (done on the Volla X23, 2026-11-09; apps, data, runtime and the `ut` instance's settings stay as they are, all in `/home`):
-1. `systemctl --user stop apklayer-instance@ut; apklayer --instance ut stop`
+1. `systemctl --user stop apklayer-instance@default; apklayer stop`
 2. `sudo mount -o remount,rw / && sudo dpkg -r apklayer && sudo mount -o remount,ro /` (`apt remove` too; `systemctl disable apklayer-binder`
    if it was enabled: the userspace binder needs no unit)
 3. Install the click (above). A `java=` line in `~/.config/apklayer/config` (`apklayer config set java <path>`; the deb without its Java dependency) would still win over
    the click's JDK: remove it.
 4. Open Apklayer once, or run `apklayer setup` (the runtime is set up again for the new package half, ~1 minute) and `apklayer list`: the launchers
-   and the always-on unit then name the click's CLI. `systemctl --user start apklayer-instance@ut` (or the next login) starts the instance.
+   and the always-on unit then name the click's CLI. `systemctl --user start apklayer-instance@default` (or the next login) starts the instance.
 
 Checked on the Volla X23 (2026-11-09, 0.4.10 test clicks; the owner's apps and data in `~/.local/share/apklayer` from the 0.4.9 deb):
 - install without root through `com.lomiri.click`; `apklayer setup --bundle apklayer-runtime-arm64-0.4.9.tar.zst` (the existing runtime set up again,
@@ -508,6 +510,11 @@ CameraControllerException; the preview was dark, the phone lying on the desk: no
 ## A compositor that stops repainting (weston's VNC output, 2026-11-14)
 weston's VNC backend stops repainting (no frame callbacks, no buffer releases) while no VNC client is connected. The shell then gets no `wl_buffer.release`, SurfaceFlinger's queue runs dry and the app's `dequeueBuffer` times out (-110); the app is not broken, it resumes when a viewer connects (or with another output/compositor). The shell has no timeout-driven release of its own: releasing a buffer the compositor may still read would tear, so this is documented, not worked around. Test on weston with a VNC client attached.
 
+## Frame pacing on Lomiri (2026-12-22)
+- Mir answers a `wl_surface.frame` that rides a commit without a buffer at once; only a commit that attaches a buffer is answered at the refresh. The shell notices and takes its vsync from the app's buffer commits (`bridge/shell/vsync.c`); shell.log says so once.
+- Lomiri offers one mode, 60 Hz, also on a 90/120 Hz panel (haydn: the DRM CRTC runs `1080x2400x60`): apps cannot show more than 60 frames a second there. `cat /sys/class/drm/sde-crtc-0/measured_fps` (Qualcomm) is the panel's real flip rate.
+- Before judging smoothness, look at `scaling_max_freq` of the big clusters: the device's thermal daemon caps them when warm.
+
 ## The phone route (2026-11-15): packages and quick checks from the Mac
 `tests/run` has no phone route; the phones have scripts in `tools/halium` (key auth to both, `UBPORTS`/`SAILFISH` in the untracked `tests/vm/local.conf`):
 - Packages. The click on Parallels (noble arm64, own tree, prebuilts without `x86_64` copied from the Mac, `git archive HEAD` of the repo, bionic_translation
@@ -533,3 +540,9 @@ weston's VNC backend stops repainting (no frame callbacks, no buffer releases) w
   source as a bottom inset whatever its frame ("TODO: non-floating IME always intersects at bottom"). A frame along the content's side made the app see the
   keyboard over the whole content (bottom inset = the content's height; tried on a simulated phone, turned 270). A side inset needs a framework patch
   (a new android-all); the shell keeps `ime = turn ? 0`.
+
+## Droidian on MediaTek mt6877 (Volla Quintus, vendor API 35, 2026-12-23)
+- Gralloc 5: the device's AIDL allocator and stable-C `mapper.mediatek.so`; their vintf fragments are staged into the instance (`cli/stack.cpp` `undeclareOwnGraphics`), `IAllocator` is in the graphics HAL list.
+- Mali needs property names over 63 characters (`PROP_NAME_MAX` 128); apps also read the device's other `ro.*`, under apklayer's own.
+- AIDL Codec2 (an Android 15 vendor): `media` = device works (2026-12-23, mt6877): `IComponentStore` is forwarded, the store declared in the instance's VINTF, and MediaTek's AIDL `IMms` forwarded too (without it SurfaceFlinger waits forever at the first decoder frame: black, `screenshot` hangs).
+- Testing over SSH: phosh freezes apps and the on-screen keyboard while the screen is off (mobile-power-saver), and runs at 500 MHz; wake it before timing anything.

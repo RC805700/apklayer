@@ -17,7 +17,7 @@ static void gbuf_release(void *data, struct wl_buffer *b)
 {
     struct window *w = data;
     for (int i = 0; i < DBUF_MAX; i++)
-        if (w->dbufs[i] == b) send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, i }, 2);
+        if (w->dbufs[i] == b) window_dmabuf_release(w, i);
 }
 static const struct wl_buffer_listener gbuf_listener = { gbuf_release };
 
@@ -43,12 +43,38 @@ void window_gralloc_frame(struct window *w, const int32_t *m, uint32_t len, cons
         fprintf(stderr, "[shell] gralloc buffer %d: %dx%d stride %d format %d, %d fds, %d ints\n", buf, m[2], m[3], m[4], m[5], nfds, num_ints);
     }
     if (!w->dbufs[buf]) return;
+    w->dbuf_held |= 1u << buf;
     if (!w->configured) {
         if (w->pending_dbuf >= 0 && w->pending_dbuf != buf)
-            send_msg(w->client, MSG_DMABUF_RELEASE, (int32_t[]){ w->id, w->pending_dbuf }, 2);
+            window_dmabuf_release(w, w->pending_dbuf);
         w->pending_dbuf = buf;
         memcpy(w->pending_ddamage, m + 9, sizeof w->pending_ddamage);
         return;
     }
     window_dmabuf_show(w, buf, m + 9);
+    w->nudge_ms = now_ms() + 100;
+}
+
+/* phoc on hwcomposer (Droidian) can leave a window's last commit off the screen until something else makes it render (a static page stayed blank):
+ * a window with no new frame for 100 ms is damaged and committed once more. */
+int wlegl_nudge_timeout(void)
+{
+    long long next = -1, now = now_ms();
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        long long t = windows[i].client && windows[i].nudge_ms ? windows[i].nudge_ms - now : -1;
+        if (windows[i].client && windows[i].nudge_ms && (next < 0 || t < next)) next = t > 0 ? t : 0;
+    }
+    return (int)next;
+}
+
+void wlegl_nudge_due(void)
+{
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        struct window *w = &windows[i];
+        if (!w->client || !w->nudge_ms || w->nudge_ms > now_ms()) continue;
+        w->nudge_ms = 0;
+        if (!w->surface || !w->configured) continue;
+        surface_damage(w->surface, 0, 0, w->w, w->h);
+        wl_surface_commit(w->surface);
+    }
 }

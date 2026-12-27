@@ -94,8 +94,13 @@ void x11_monitors_reload(void)
             for (; it.rem && nmon < X11_MAX_MONITORS; xcb_randr_monitor_info_next(&it)) {
                 const xcb_randr_monitor_info_t *m = it.data;
                 if (m->width <= 0 || m->height <= 0) continue;
+                /* Xvfb's RandR monitor can be larger than the root window (1280x1024 on a 1280x800 screen): clip to the screen. */
+                int x0 = m->x < 0 ? 0 : m->x, y0 = m->y < 0 ? 0 : m->y;
+                int x1 = m->x + (int)m->width > screen->width_in_pixels ? screen->width_in_pixels : m->x + (int)m->width;
+                int y1 = m->y + (int)m->height > screen->height_in_pixels ? screen->height_in_pixels : m->y + (int)m->height;
+                if (x1 <= x0 || y1 <= y0) continue;
                 struct x11_monitor *d = &monitors[nmon++];
-                *d = (struct x11_monitor){ m->x, m->y, m->width, m->height, (int)m->width_in_millimeters, (int)m->height_in_millimeters, m->primary, 0, "" };
+                *d = (struct x11_monitor){ x0, y0, x1 - x0, y1 - y0, (int)m->width_in_millimeters, (int)m->height_in_millimeters, m->primary, 0, "" };
                 xcb_get_atom_name_reply_t *nr = xcb_get_atom_name_reply(xc, xcb_get_atom_name(xc, m->name), NULL);
                 if (nr) { snprintf(d->name, sizeof d->name, "%.*s", xcb_get_atom_name_name_length(nr), xcb_get_atom_name_name(nr)); free(nr); }
                 d->scale = d->name[0] ? scale_for_monitor(d->name) : 0;
