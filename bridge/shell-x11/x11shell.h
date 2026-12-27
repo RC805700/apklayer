@@ -298,6 +298,7 @@ void window_send_state(struct window *w);
 void window_check_wm_state(struct window *w);
 void window_present(struct window *w, xcb_pixmap_t pixmap, int buf, int temporary, const int32_t *damage);
 void present_forget_window(struct window *w);
+void present_import_error(xcb_pixmap_t p);
 void window_present_slot(struct window *w, xcb_pixmap_t pixmap, int bw, int bh, int slot);
 void present_complete(uint32_t serial, uint64_t ust);
 void window_dmabuf_show(struct window *w, int buf, const int32_t *damage);

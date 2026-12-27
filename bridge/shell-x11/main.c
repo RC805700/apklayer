@@ -58,10 +58,11 @@ static void intern_atoms(void)
 }
 
 static xcb_extension_t *exts[] = { &xcb_dri3_id, &xcb_present_id, &xcb_shm_id, &xcb_randr_id, &xcb_xfixes_id };
+static uint8_t dri3_opcode;
 static void init_extensions(void)
 {
     const xcb_query_extension_reply_t *r = xcb_get_extension_data(xc, exts[0]);
-    have_dri3 = r && r->present; dri3_base = r ? r->first_event : 0;
+    have_dri3 = r && r->present; dri3_base = r ? r->first_event : 0; dri3_opcode = r ? r->major_opcode : 0;
     r = xcb_get_extension_data(xc, exts[1]);
     /* Present's events (CompleteNotify) come as Generic Events (XGE) with the
      * extension's major opcode and event type, not through first_event (which is 0). */
@@ -343,6 +344,7 @@ int main(int argc, char **argv)
                     xcb_generic_error_t *er = (void *)ev;
                     fprintf(stderr, "[x11-shell] X error %u (opcode %u/%u, resource %u)\n",
                             er->error_code, er->major_code, er->minor_code, er->resource_id);
+                    if (dri3_opcode && er->major_code == dri3_opcode) present_import_error(er->resource_id);
                 } else if (t == XCB_GE_GENERIC) {
                     xcb_ge_generic_event_t *ge = (void *)ev;
                     if (ge->extension == present_opcode) {

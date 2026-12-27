@@ -209,13 +209,39 @@ static xcb_pixmap_t import_dri3(struct window *w, const int32_t *m, const int *f
     uint64_t mod = ((uint64_t)(uint32_t)m[7] << 32) | (uint32_t)m[6];
     int32_t dupfds[4];
     for (int i = 0; i < nfds && i < 4; i++) dupfds[i] = dup(fds[i]);
-    xcb_void_cookie_t ck = xcb_dri3_pixmap_from_buffers_checked(xc, p, w->xwin, nfds,
+    /* Unchecked void request: no xcb_request_check round-trip per frame (KWin/Mesa/GameNative
+     * all import this way). A refusal arrives as an async X error, handled by present_import_error. */
+    xcb_dri3_pixmap_from_buffers(xc, p, w->xwin, nfds,
         m[3], m[4], m[8], m[12], m[9], m[13], m[10], m[14], m[11], m[15],
         24, 32, mod, dupfds);
-    xcb_generic_error_t *e = xcb_request_check(xc, ck);
-    for (int i = 0; i < nfds && i < 4; i++) close(dupfds[i]);
-    if (e) { if (debug_input) fprintf(stderr, "[x11-shell] DRI3 refused %dx%d fourcc %x mod %llx: error %d\n", m[3], m[4], m[2], (unsigned long long)mod, e->error_code); free(e); return 0; }
     return p;
+}
+
+/* An async X error on a DRI3 PixmapFromBuffers (main.c): the buffer could not be imported.
+ * Forget the slot so the app's buffer goes back instead of stalling the producer. */
+void present_import_error(xcb_pixmap_t p)
+{
+    for (int i = 0; i < MAX_WINDOWS; i++) {
+        struct window *w = &windows[i];
+        for (int b = 0; b < DBUF_MAX; b++)
+            if (w->dbufs[b].pixmap == p && w->dbufs[b].valid) {
+                if (debug_input) fprintf(stderr, "[x11-shell] DRI3 refused pixmap %u (buffer %d)\n", p, b);
+                w->dbufs[b].pixmap = 0;
+                w->dbufs[b].valid = 0;
+                sharpen_win_forget(w, b);
+                window_dmabuf_release(w, b);
+                return;
+            }
+    }
+}
+
+/* Drop one app buffer's import and give the buffer back (a size change replaces all slots). */
+static void drop_dbuf(struct window *w, int buf)
+{
+    if (w->dbufs[buf].pixmap) { sharpen_win_forget(w, buf); xcb_free_pixmap(xc, w->dbufs[buf].pixmap); }
+    w->dbufs[buf].pixmap = 0;
+    w->dbufs[buf].valid = 0;
+    window_dmabuf_release(w, buf);
 }
 
 /* Linear single-plane 8888 dmabuf: copy it into an XImage pixmap. Works on Xvfb and on
@@ -281,20 +307,24 @@ void window_dmabuf_frame(struct window *w, const int32_t *m, const int *fds, int
     w->dbuf_held |= 1u << buf;
     sharpen_win_new_frame(w, buf);
     if (nfds > 0) {
-        xcb_pixmap_t p = 0;
-        if (have_dri3) p = import_dri3(w, m, fds, nfds);
+        /* fds come only on the first frame naming a buffer (or after a size change): import once
+         * and cache the pixmap by index, as the Wayland shell caches wl_buffers (dmabuf.c). */
+        if (m[3] > 0 && m[4] > 0 && (m[3] != w->w || m[4] != w->h)) {
+            for (int i = 0; i < DBUF_MAX; i++) if (i != buf && w->dbufs[i].pixmap) drop_dbuf(w, i);
+            w->w = m[3]; w->h = m[4];
+        }
+        if (w->dbufs[buf].pixmap) { sharpen_win_forget(w, buf); xcb_free_pixmap(xc, w->dbufs[buf].pixmap); w->dbufs[buf].pixmap = 0; }
+        xcb_pixmap_t p = have_dri3 ? import_dri3(w, m, fds, nfds) : 0;
         if (!p) p = copy_dmabuf(w, m, fds, nfds);
-        if (getenv("APKLAYER_DEBUG_INPUT")) fprintf(stderr, "[x11-shell] dmabuf %d: %dx%d fourcc %x mod %llx -> pixmap %u\n",
+        if (debug_input) fprintf(stderr, "[x11-shell] dmabuf %d: %dx%d fourcc %x mod %llx -> pixmap %u\n",
             buf, m[3], m[4], m[2], (unsigned long long)(((uint64_t)(uint32_t)m[7] << 32) | (uint32_t)m[6]), p);
-        if (w->dbufs[buf].pixmap) { sharpen_win_forget(w, buf); xcb_free_pixmap(xc, w->dbufs[buf].pixmap); }
         w->dbufs[buf].pixmap = p;
         w->dbufs[buf].valid = p != 0;
         w->dbufs[buf].bw = m[3]; w->dbufs[buf].bh = m[4];
-        if (p && (m[3] != w->w || m[4] != w->h)) { w->w = m[3]; w->h = m[4]; }
+        sharpen_win_import(w, buf, m, fds, nfds);   /* dups what the filter keeps (only with fds) */
     }
     if (w->dbufs[buf].valid) {
         int32_t damage[4] = { m[16], m[17], m[18], m[19] };
-        sharpen_win_import(w, buf, m, fds, nfds);   /* dups what the filter keeps */
         window_dmabuf_show(w, buf, damage);
     } else if (nfds > 0) {
         window_dmabuf_release(w, buf);
@@ -332,22 +362,25 @@ void window_gralloc_frame(struct window *w, const int32_t *m, uint32_t len, cons
     int bpp = fourcc == DRM_FORMAT_RGB565 ? 2 : 4;
     int have = nfds > 0 && fourcc && m[2] > 0 && m[3] > 0 && m[4] > 0 && m[4] < 65536;
     if (have) {
+        if (m[2] != w->w || m[3] != w->h) {
+            for (int i = 0; i < DBUF_MAX; i++) if (i != buf && w->dbufs[i].pixmap) drop_dbuf(w, i);
+            w->w = m[2]; w->h = m[3];
+        }
         d[1] = buf; d[2] = (int32_t)fourcc; d[3] = m[2]; d[4] = m[3]; d[5] = 1;
         d[8] = m[4] * bpp;   /* gralloc strides in pixels, dmabuf ones in bytes */
+        if (w->dbufs[buf].pixmap) { sharpen_win_forget(w, buf); xcb_free_pixmap(xc, w->dbufs[buf].pixmap); w->dbufs[buf].pixmap = 0; }
         xcb_pixmap_t p = have_dri3 ? import_dri3(w, d, fds, nfds) : 0;
         if (!p) p = copy_dmabuf(w, d, fds, nfds);
-        if (getenv("APKLAYER_DEBUG_INPUT"))
+        if (debug_input)
             fprintf(stderr, "[x11-shell] gralloc %d: %dx%d stride %d format %d -> pixmap %u\n",
                     buf, m[2], m[3], m[4], m[5], p);
-        if (w->dbufs[buf].pixmap) { sharpen_win_forget(w, buf); xcb_free_pixmap(xc, w->dbufs[buf].pixmap); }
         w->dbufs[buf].pixmap = p;
         w->dbufs[buf].valid = p != 0;
         w->dbufs[buf].bw = m[2]; w->dbufs[buf].bh = m[3];
-        if (p && (m[2] != w->w || m[3] != w->h)) { w->w = m[2]; w->h = m[3]; }
+        sharpen_win_import(w, buf, d, fds, nfds);   /* dups what the filter keeps */
     }
     if (w->dbufs[buf].valid) {
         int32_t damage[4] = { m[9], m[10], m[11], m[12] };
-        if (have) sharpen_win_import(w, buf, d, fds, nfds);   /* dups what the filter keeps */
         window_dmabuf_show(w, buf, damage);
     } else if (nfds > 0) {
         window_dmabuf_release(w, buf);
