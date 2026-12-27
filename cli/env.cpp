@@ -308,6 +308,10 @@ NativeEnv nativeEnv(const Layout& layout, const Instance& instance) {
         displayBackend(layout);
         if (const char* wd = getenv("WAYLAND_DISPLAY")) env["WAYLAND_DISPLAY"] = wd;
         if (!env.count("WAYLAND_DISPLAY")) env["WAYLAND_DISPLAY"] = "wayland-0";
+    } else if (layout.shellBinary() == join(layout.build, "bridge/shell/apklayer-shell-x11")) {
+        // The X11 DRI3 pixmap format is XRGB8888/ARGB8888 (B,G,R in memory); ask gralloc to allocate
+        // composer-visible RGBA_8888 buffers in ARGB8888 so the shell can import them zero-copy.
+        env["APKLAYER_GRALLOC_XRGB"] = "1";
     }
     haliumEnvDefaults(env, layout);
     // NVIDIA's GL shader cache: the default (~/.cache/nvidia/GLCache, 128 MB, shared with every program) was nearly full with apklayer's alone, so

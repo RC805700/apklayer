@@ -229,6 +229,17 @@ static uint32_t alloc_flags(struct apklayer_gfx *gfx, uint32_t fourcc, uint32_t 
 int apklayer_gfx_alloc(struct apklayer_gfx *gfx, uint32_t width, uint32_t height, uint32_t fourcc, uint32_t usage,
                        struct apklayer_gfx_buffer *out)
 {
+    /* apklayer patch (Waydroid's invert_colors, native X11 shell): X11's DRI3 pixmap format is
+     * ARGB8888/XRGB8888 (B,G,R in memory), while Android's RGBA_8888/RGBX_8888 gralloc allocations
+     * are ABGR8888/XBGR8888 (R,G,B). Allocate and report composer-visible buffers in X11's byte
+     * order so the shell imports them zero-copy, without a per-window GPU copy pass or extra
+     * output buffers. Non-composer buffers (bitmaps, camera, video) keep their natural byte order. */
+    static int xrgb = -1;
+    if (xrgb < 0) { const char *e = getenv("APKLAYER_GRALLOC_XRGB"); xrgb = e && *e && strcmp(e, "0") != 0; }
+    if (xrgb && (usage & APKLAYER_GFX_SCANOUT)) {
+        if (fourcc == DRM_FORMAT_ABGR8888) fourcc = DRM_FORMAT_ARGB8888;
+        else if (fourcc == DRM_FORMAT_XBGR8888) fourcc = DRM_FORMAT_XRGB8888;
+    }
     uint32_t flags = gbm_flags(gfx, usage);
     bool supported = gbm_device_is_format_supported(gfx->gbm, fourcc, flags) != 0;
     const struct pack_spec *pack = supported ? NULL : find_pack(fourcc);
