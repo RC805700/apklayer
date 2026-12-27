@@ -77,6 +77,15 @@ static const char *FS_BLIT =
     "precision highp float;\n"
     "uniform sampler2D tex; varying vec2 uv;\n"
     "void main() { gl_FragColor = vec4(texture2D(tex, uv).rgb, 1.0); }\n";
+/* A single-tap 1:1 copy of an app buffer's external image into an XRGB8888 output slot:
+ * DRM_FORMAT_ABGR8888 (Android's RGBA_8888, R,G,B,A in memory) imports as GL RGBA, and a
+ * GBM_FORMAT_XRGB8888 framebuffer (x:R:G:B little-endian) stores logical RGB as B,G,R in memory,
+ * which is what X11's depth 24/bpp 32 DRI3 pixmap expects. No swizzle is needed. */
+static const char *FS_COPY =
+    "#extension GL_OES_EGL_image_external : require\n"
+    "precision highp float;\n"
+    "uniform samplerExternalOES tex; varying vec2 uv;\n"
+    "void main() { gl_FragColor = vec4(texture2D(tex, uv).rgb, 1.0); }\n";
 /* frame generation (apklayer patch): a per-pixel luma-motion adaptive blend of two app buffers. Two external-image samplers (the app buffers are
  * GL_TEXTURE_EXTERNAL_OES), so the external-image extension line is kept (unlike FS_BLIT's one 2D sampler). GL_LINEAR on the externals resamples to the output size.
  * Anti-ghost (apklayer patch): flat/low-motion pixels keep the smooth crossfade mix(a,b,t) (the ghost is invisible there); where the two frames differ a lot (|b-a|
@@ -343,6 +352,7 @@ int sharpen_prepare(struct sharpen *s, uint32_t fourcc, int w, int h, int n, con
         }
         s->destroy_image(s->dpy, probe);
         s->fast_prog = program(FS_FAST);  /* 0 if it does not build: an upscale fails, the window is shown unfiltered */
+        s->copy_prog = program(FS_COPY);  /* X11's 1:1 channel conversion */
         { const char *v = (const char *)glGetString(GL_VERSION), *g = getenv("APKLAYER_SHARPEN_GATHER"); int ma = 0, mi = 0;  /* APKLAYER_SHARPEN_GATHER=0: FS_FAST only (a test knob) */
           if (v && sscanf(v, "OpenGL ES %d.%d", &ma, &mi) == 2 && ma * 10 + mi >= 31 && !(g && !strcmp(g, "0"))) s->fast31_prog = program_vs(VS_FAST31, FS_FAST31);
           s->discard = ma >= 3 ? (void *)eglGetProcAddress("glInvalidateFramebuffer") : strstr((const char *)glGetString(GL_EXTENSIONS), "GL_EXT_discard_framebuffer") ? (void *)eglGetProcAddress("glDiscardFramebufferEXT") : NULL; }
@@ -1080,6 +1090,54 @@ int sharpen_render_async(struct sharpen *s, int buf, int ow, int oh, float sharp
     s->async = 1;
     s->fence = -1;
     LOCKED(s, rc = render_impl(s, buf, ow, oh, sharpness, slot, fresh));
+    rc = sh_drawn(s, rc, slot);
+    s->async = 0;
+    if (rc == 0) *fence = s->fence;
+    else if (s->fence >= 0) close(s->fence);
+    s->fence = -1;
+    pthread_mutex_unlock(&s->lock);
+    return rc;
+}
+
+/* X11 channel conversion: one tap from the app's external image into an XRGB8888 output slot at its own size.
+ * The context is made current before pick_slot (slot_make uses GL to create the FBO), unlike the fast path.
+ * No flt_size / flt_slow: this is a straight copy, not part of the render filter's upscale budget. */
+static int copy_impl(struct sharpen *s, int buf, int ow, int oh, int *slot, int *fresh)
+{
+    if (!s || !s->ready || !s->copy_prog || buf < 0 || buf >= BUFS || !s->in[buf].image || ow <= 0 || oh <= 0) return -1;
+    eglMakeCurrent(s->dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, s->ctx);
+    int k = pick_slot(s, ow, oh, fresh);
+    if (k < 0) return k;
+    struct slot *o = &s->out[k];
+    glBindBuffer(GL_ARRAY_BUFFER, s->vbo);
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
+    glDisable(GL_BLEND);
+    glBindFramebuffer(GL_FRAMEBUFFER, o->fbo);
+    glViewport(0, 0, ow, oh);
+    sh_discard(s);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, s->in[buf].tex);
+    glUseProgram(s->copy_prog);
+    glUniform1i(glGetUniformLocation(s->copy_prog, "tex"), 0);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    gpu_end(s);
+    o->busy = 1;
+    o->used = ++s->tick;
+    s->last = k;
+    *slot = k;
+    return 0;
+}
+
+int sharpen_copy_async(struct sharpen *s, int buf, int ow, int oh, int *slot, int *fresh, int *fence)
+{
+    int rc = -1;
+    *fence = -1;
+    if (!s) return -1;
+    pthread_mutex_lock(&s->lock);
+    s->async = 1;
+    s->fence = -1;
+    LOCKED(s, rc = copy_impl(s, buf, ow, oh, slot, fresh));
     rc = sh_drawn(s, rc, slot);
     s->async = 0;
     if (rc == 0) *fence = s->fence;
