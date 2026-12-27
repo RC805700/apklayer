@@ -149,7 +149,7 @@ struct window {
     int out_idx;                /* the monitor (RandR 1.5) the window was last configured on */
     int test_out_idx;           /* test input: a forced monitor index, -1: the real one */
     int navbar_pref;
-    int fullscreen, maximized, keep_fullscreen;
+    int fullscreen, maximized, keep_fullscreen, fullscreen_seen;
     int nav_hidden, nav_h, nav_layer;
     int input_type, ime_options;
     int text_input_enabled;
@@ -295,7 +295,7 @@ void window_to_app(const struct window *w, int *x, int *y);
 void window_close(struct window *w);
 void window_focus(struct window *w, int focused);
 void window_send_state(struct window *w);
-void window_check_minimized(struct window *w);
+void window_check_wm_state(struct window *w);
 void window_present(struct window *w, xcb_pixmap_t pixmap, int buf, int temporary, const int32_t *damage);
 void present_forget_window(struct window *w);
 void window_present_slot(struct window *w, xcb_pixmap_t pixmap, int bw, int bh, int slot);
@@ -357,6 +357,7 @@ void xi2_init(void);
 void xi2_events(xcb_generic_event_t *ev, uint16_t et);
 extern uint8_t xi2_opcode;   /* XInput2's major opcode (Generic Events of that extension) */
 void xi2_forget_window(struct window *w);
+int xi2_seat_touch(void);
 void pointerlock_set(struct window *w, int on);
 int pointerlock_wanted(const struct window *w);
 uint32_t kb_android_meta(void);   /* Android KeyEvent meta bits of the modifiers held now (keyboard.c) */

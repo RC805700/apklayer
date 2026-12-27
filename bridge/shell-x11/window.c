@@ -220,19 +220,25 @@ void window_send_state(struct window *w)
     send_msg(W_TARGET(w), MSG_STATE, (int32_t[]){ W_ID(w), (w->activated ? 1 : 0) | (w->minimized ? 2 : 0) }, 2);
 }
 
-/* The window manager minimized the window: _NET_WM_STATE_HIDDEN or ICCCM WM_STATE
- * IconicState (the state of a minimized window, and of one on a hidden workspace). */
-void window_check_minimized(struct window *w)
+/* The window manager changed the window's EWMH state: minimized (_NET_WM_STATE_HIDDEN or
+ * ICCCM WM_STATE IconicState), maximized, or fullscreen. A desktop leaving fullscreen clears
+ * WO_FULLSCREEN's keep_fullscreen, so the app's own fullscreen works from then on (geometry.c). */
+void window_check_wm_state(struct window *w)
 {
     if (!w->client || !w->xwin) return;
-    int hidden = 0;
+    int hidden = 0, full = 0, maxv = 0, maxh = 0;
     xcb_get_property_reply_t *r = xcb_get_property_reply(xc,
         xcb_get_property(xc, 0, w->xwin, atom_net_wm_state, XCB_ATOM_ATOM, 0, 64), NULL);
     if (r) {
         if (r->format == 32 && r->type == XCB_ATOM_ATOM) {
             int n = xcb_get_property_value_length(r) / 4;
             xcb_atom_t *a = xcb_get_property_value(r);
-            for (int i = 0; i < n; i++) if (a[i] == atom_net_wm_state_hidden) hidden = 1;
+            for (int i = 0; i < n; i++) {
+                if (a[i] == atom_net_wm_state_hidden) hidden = 1;
+                else if (a[i] == atom_net_wm_state_fullscreen) full = 1;
+                else if (a[i] == atom_net_wm_state_max_v) maxv = 1;
+                else if (a[i] == atom_net_wm_state_max_h) maxh = 1;
+            }
         }
         free(r);
     }
@@ -248,6 +254,28 @@ void window_check_minimized(struct window *w)
         w->minimized = hidden;
         if (debug_input) fprintf(stderr, "[x11-shell] window %d %s\n", w->id, hidden ? "minimized" : "restored");
         window_send_state(w);
+    }
+    int maxed = maxv && maxh;
+    if (maxed != w->maximized) {
+        w->maximized = maxed;
+        if (debug_input) fprintf(stderr, "[x11-shell] window %d %s\n", w->id, maxed ? "maximized" : "restored size");
+    }
+    if (full) {
+        w->fullscreen_seen = 1;
+        if (!w->fullscreen) {
+            w->fullscreen = 1;
+            if (w->configured) window_send_configure(w);
+        }
+    } else if (w->fullscreen_seen) {
+        w->fullscreen_seen = 0;
+        if (w->fullscreen) {
+            w->fullscreen = 0;
+            if (w->keep_fullscreen) {
+                w->keep_fullscreen = 0;
+                if (debug_input) fprintf(stderr, "[x11-shell] window %d: fullscreen left by the desktop\n", w->id);
+            }
+            if (w->configured) window_send_configure(w);
+        }
     }
 }
 
@@ -284,6 +312,34 @@ void window_set_fullscreen(struct window *w, int on)
     ewmh_state(w->xwin, atom_net_wm_state_fullscreen, on);
     xcb_flush(xc);
     if (w->configured) window_send_configure(w);   /* the desktop bar hides in fullscreen (window_has_navbar) */
+}
+
+/* The default for WO_AUTO (mobile.c): maximized on an x86 PC and on a device with a touchscreen,
+ * at the app's own size on other ARM computers. */
+static int opens_maximized(void)
+{
+#if defined(__x86_64__) || defined(__i386__)
+    return 1;
+#else
+    return xi2_seat_touch();
+#endif
+}
+
+/* How a new window opens (window-open, asked before it is mapped): dialogs keep their own size
+ * under WO_AUTO; a window opened fullscreen by the setting ignores the app's own immersive off
+ * until F11 or the desktop leaves fullscreen. */
+static void window_open_state(struct window *w, int open, int dialog)
+{
+    if (open == WO_AUTO) open = opens_maximized() && !dialog ? WO_MAXIMIZED : WO_NORMAL;
+    if (open == WO_MAXIMIZED && !w->mobile) {
+        w->maximized = 1;
+        ewmh_state(w->xwin, atom_net_wm_state_max_v, 1);
+        ewmh_state(w->xwin, atom_net_wm_state_max_h, 1);
+    } else if (open == WO_FULLSCREEN) {
+        w->keep_fullscreen = 1;
+        window_set_fullscreen(w, 1);
+    }
+    xcb_flush(xc);
 }
 
 void window_set_mode(struct window *w, int mode)
@@ -586,8 +642,18 @@ void window_create(struct client *c, int id, int width, int height, const char *
         }
     }
     fprintf(stderr, "[x11-shell] window %d for %s: %dx%d '%s' (%s)\n", id, c->pkg, w->w, w->h, w->title, package);
+    if (gamemode_wanted()) window_set_fullscreen(w, 1);   /* SteamOS Game Mode: fullscreen, as on Wayland */
+    else window_open_state(w, c->window_open, dialog);
     window_send_configure(w);
     window_show_splash(w);   /* maps at once with the app's logo until its first frame */
+    /* WMs like KWin honour _NET_WM_STATE before the map, others (mwm) only once the client
+     * is managed: ask again now that the map request is queued. */
+    if (w->mobile || w->maximized) {
+        ewmh_state(w->xwin, atom_net_wm_state_max_v, 1);
+        ewmh_state(w->xwin, atom_net_wm_state_max_h, 1);
+    }
+    if (w->fullscreen) ewmh_state(w->xwin, atom_net_wm_state_fullscreen, 1);
+    if (w->mobile || w->maximized || w->fullscreen) xcb_flush(xc);
     /* an app that asked to attach before the window was created (window_attach_input) */
     for (int i = 0; i < MAX_CLIENTS; i++)
         if (clients[i].fd >= 0 && clients[i].attach_title[0] && !strcmp(clients[i].attach_title, w->title))

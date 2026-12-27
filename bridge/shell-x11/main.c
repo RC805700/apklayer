@@ -229,7 +229,7 @@ static void window_event(xcb_generic_event_t *ev)
     } else if (type == XCB_PROPERTY_NOTIFY) {
         xcb_property_notify_event_t *e = (void *)ev;
         struct window *w = window_for_window(e->window);
-        if (w && (e->atom == atom_net_wm_state || e->atom == atom_wm_state)) window_check_minimized(w);
+        if (w && (e->atom == atom_net_wm_state || e->atom == atom_wm_state)) window_check_wm_state(w);
         else if (e->window == root_window && e->atom == atom_resource_manager) read_ui_scale();   /* the XSettings daemon changed Xft.dpi */
     }
 }

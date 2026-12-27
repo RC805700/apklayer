@@ -13,7 +13,9 @@ enum { T_STYLUS = 2, T_ERASER = 4 };
 #define BTN_STYLUS2 0x14c
 
 uint8_t xi2_opcode;   /* XInput2's major opcode: its events are Generic Events of that extension */
-static int have_xi;
+static int have_xi, seat_touch;   /* a touchscreen on the seat: WO_AUTO opens maximized on a tablet (mobile.c) */
+
+int xi2_seat_touch(void) { return seat_touch; }
 
 struct touchpt { int id; struct window *w; };
 static struct touchpt touches[16];
@@ -39,6 +41,17 @@ void xi2_init(void)
     if (!r || !r->present) return;
     have_xi = 1;
     xi2_opcode = r->major_opcode;
+    xcb_input_xi_query_device_reply_t *devs = xcb_input_xi_query_device_reply(xc,
+        xcb_input_xi_query_device(xc, XCB_INPUT_DEVICE_ALL), NULL);
+    if (devs) {
+        xcb_input_xi_device_info_iterator_t di = xcb_input_xi_query_device_infos_iterator(devs);
+        for (; di.rem; xcb_input_xi_device_info_next(&di)) {
+            xcb_input_device_class_iterator_t ci = xcb_input_xi_device_info_classes_iterator(di.data);
+            for (; ci.rem; xcb_input_device_class_next(&ci))
+                if (ci.data->type == XCB_INPUT_DEVICE_CLASS_TYPE_TOUCH) seat_touch = 1;
+        }
+        free(devs);
+    }
     struct { xcb_input_event_mask_t h; uint32_t mask; } m;
     m.h.deviceid = XCB_INPUT_DEVICE_ALL;
     m.h.mask_len = 1;

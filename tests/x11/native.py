@@ -9,7 +9,7 @@ output size and density (RandR 1.5 virtual monitors); rebuffer in place; initial
 the work area; TEST_LAYOUT/WHEEL/PEN/SCALE/OUTPUT/SUSPEND; rich
 clipboard (HTML, image, copied files) and PRIMARY fallback; XDND drops, hover (MSG_DRAG) and
 app -> desktop drags (MSG_DRAG_ICON/MSG_DRAG_OUT -> XDND source with files, text and the drag icon);
-minimized state.
+window-open WO_* (normal, auto, maximized, fullscreen, dialogs, game mode, keep_fullscreen); minimized state.
 
 Usage: tests/x11/native.py [path-to-apklayer-shell-x11]
 Needs Xvfb, xprop, xwininfo; the clipboard/XDND/WM_STATE helpers need cc and pkg-config (xcb);
@@ -594,6 +594,123 @@ def test_app_drag_out():
             except Exception: p.kill()
 
 
+def test_window_open():
+    spybin = helper("wmspy")
+    if not spybin:
+        print("  (window-open test skipped: no cc/pkg-config xcb)")
+        return
+    sh = Shell(free_display())
+    spy = subprocess.Popen([spybin, sh.display], env=sh.env, stdin=subprocess.PIPE,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    lines = []
+    threading.Thread(target=lambda: [lines.append(l.rstrip()) for l in spy.stdout], daemon=True).start()
+    try:
+        end = time.time() + 3
+        while time.time() < end and not any(l == "READY" for l in lines): time.sleep(0.02)
+        assert "READY" in lines, "wmspy did not start"
+        def until(what, cond, timeout=3):
+            end = time.time() + timeout
+            while time.time() < end:
+                c.pump(0.03)
+                if cond(): return
+            assert cond(), what
+        def open_win(pkg, open_state, title, width=480, height=640, nb=0):
+            c = sh.client(pkg)
+            c.send(15, struct.pack("<4i", 1, 1, nb, open_state))   # desktop style, how it opens
+            shm = os.path.join(sh.tmp, "wo-%s.shm" % pkg.replace(".", "_"))
+            with open(shm, "wb") as f: f.truncate(width * height * 4 * 2)
+            c.send(2, struct.pack("<iii", 1, width, height) + (shm + "\0" + title).encode())
+            first = c.wait(107, 3)
+            assert first, "CONFIGURE for " + title
+            c.seen.insert(0, first)   # keep it in order for the tests that check the latest CONFIGURE
+            c.pump(0.25)
+            ids = [l.split()[0] for l in sh.tree().splitlines() if ('"%s":' % title) in l]
+            assert ids, "X window for " + title
+            return c, ids[0]
+        def states(xid):
+            return [l for l in lines if l.startswith("STATE 0x%x " % int(xid, 0))]
+        def cfgs(c):
+            c.pump(0.03)
+            return [cfg10((t, d)) for t, d in c.seen if t == 107 and len(d) >= 40]
+        def has(state_lines, op, atom):
+            return any((" " + op + " ") in l and atom in l for l in state_lines)
+        def set_state(xid, name, w=0, h=0):
+            mark = len(lines)
+            spy.stdin.write("SET 0x%x %s%s\n" % (int(xid, 0), name, " %d %d" % (w, h) if w and h else ""))
+            spy.stdin.flush()
+            end = time.time() + 3
+            while time.time() < end and not any(l.startswith("SET 0x%x " % int(xid, 0)) for l in lines[mark:]):
+                time.sleep(0.02)
+            assert any(l.startswith("SET 0x%x " % int(xid, 0)) for l in lines[mark:]), "wmspy did not apply SET"
+
+        # normal: no maximize or fullscreen request; the app's floating size, with the desktop nav bar
+        c, xid = open_win("open.normal", 0, "Open Normal")
+        assert not has(states(xid), "ADD", "_NET_WM_STATE_"), states(xid)
+        assert cfgs(c)[-1][1:3] == (480, 640) and cfgs(c)[-1][5] > 0, cfgs(c)[-1]
+        print("  WO_NORMAL: floating size and nav bar OK")
+
+        # auto: maximized on x86 PCs and touch devices, dialogs keep their own size
+        c, xid = open_win("open.auto", 3, "Open Auto")
+        if os.uname().machine in ("x86_64", "i386"):
+            until("WO_AUTO max request", lambda: has(states(xid), "ADD", "_NET_WM_STATE_MAXIMIZED_VERT") and
+                  has(states(xid), "ADD", "_NET_WM_STATE_MAXIMIZED_HORZ"))
+            until("WO_AUTO configured to the output", lambda: cfgs(c) and cfgs(c)[-1][1:3] == (1280, 800))
+        c, xid = open_win("apklayer.installer", 3, "Open Auto Dialog")
+        c.pump(0.2)
+        assert not has(states(xid), "ADD", "_NET_WM_STATE_MAXIMIZED_") and not has(states(xid), "ADD", "_NET_WM_STATE_FULLSCREEN"), states(xid)
+        print("  WO_AUTO (x86 maximized, dialog floating) OK")
+
+        # maximized: WM removal restores the floating size
+        c, xid = open_win("open.max", 1, "Open Max")
+        until("WO_MAXIMIZED request", lambda: has(states(xid), "ADD", "_NET_WM_STATE_MAXIMIZED_VERT") and
+              has(states(xid), "ADD", "_NET_WM_STATE_MAXIMIZED_HORZ"))
+        until("maximized configured to the output", lambda: cfgs(c) and cfgs(c)[-1][1:3] == (1280, 800))
+        set_state(xid, "NONE", 480, 640)
+        until("restored floating size", lambda: cfgs(c) and cfgs(c)[-1][1:3] == (480, 640))
+        print("  WO_MAXIMIZED (opens maximized, restored floating size) OK")
+
+        # fullscreen: the app's immersive off cannot leave it, the desktop can (F11 or a state change)
+        c, xid = open_win("open.full", 2, "Open Full")
+        until("WO_FULLSCREEN request", lambda: has(states(xid), "ADD", "_NET_WM_STATE_FULLSCREEN"))
+        until("fullscreen configured with no nav bar", lambda: cfgs(c) and cfgs(c)[-1][1:3] == (1280, 800) and cfgs(c)[-1][5] == 0)
+        mark = len(states(xid))
+        c.send(18, struct.pack("<2i", 1, 0)); c.send(18, struct.pack("<2i", 1, 1))
+        c.pump(0.3)
+        assert len(states(xid)) == mark, states(xid)[mark:]
+        set_state(xid, "NONE", 480, 640)
+        until("desktop leaving fullscreen restores the nav bar", lambda: cfgs(c) and cfgs(c)[-1][1:3] == (480, 640) and cfgs(c)[-1][5] > 0)
+        mark = len(states(xid))
+        c.send(18, struct.pack("<2i", 1, 1)); c.send(18, struct.pack("<2i", 1, 0))
+        until("app's own fullscreen works after desktop leave", lambda: has(states(xid)[mark:], "ADD", "_NET_WM_STATE_FULLSCREEN") and
+              has(states(xid)[mark:], "REMOVE", "_NET_WM_STATE_FULLSCREEN"))
+        print("  WO_FULLSCREEN (keep_fullscreen, desktop leave, app fullscreen after) OK")
+
+        # F11 leaves the setting's fullscreen too
+        c, xid = open_win("open.f11", 2, "Open F11")
+        until("F11 window fullscreen", lambda: has(states(xid), "ADD", "_NET_WM_STATE_FULLSCREEN"))
+        c.test_input(1, 87, 1, 0, window=b"Open F11")   # KEY_F11 down
+        until("F11 leaves fullscreen", lambda: has(states(xid), "REMOVE", "_NET_WM_STATE_FULLSCREEN"))
+        mark = len(states(xid))
+        c.send(18, struct.pack("<2i", 1, 1)); c.send(18, struct.pack("<2i", 1, 0))
+        until("app fullscreen works after F11", lambda: has(states(xid)[mark:], "ADD", "_NET_WM_STATE_FULLSCREEN") and
+              has(states(xid)[mark:], "REMOVE", "_NET_WM_STATE_FULLSCREEN"))
+        print("  WO_FULLSCREEN (F11 clears keep_fullscreen) OK")
+
+        # game mode overrides the opening state, as on Wayland
+        gm = sh.client("gm.app")
+        gm.send(22, struct.pack("<i", 1))   # MSG_GAMEMODE on
+        gm.pump(0.1)
+        c, xid = open_win("gm.win", 0, "Open Gamemode")
+        until("game mode fullscreen", lambda: has(states(xid), "ADD", "_NET_WM_STATE_FULLSCREEN"))
+        print("  game mode opens fullscreen OK")
+    finally:
+        spy.stdin.close()
+        spy.terminate()
+        try: spy.wait(timeout=2)
+        except Exception: spy.kill()
+        sh.stop()
+
+
 def main():
     print("x11 native shell tests:", BIN)
     test_identity_splash()
@@ -602,7 +719,8 @@ def main():
     test_monitors()
     test_clipboard_dnd_state()
     test_app_drag_out()
-    print("OK: x11 native shell (identity/splash, configure/scale/turn, test input, rebuffer, fit, rich clipboard, XDND hover/drop, app drag out, state)")
+    test_window_open()
+    print("OK: x11 native shell (identity/splash, configure/scale/turn, test input, rebuffer, fit, rich clipboard, XDND hover/drop, app drag out, window-open, state)")
 
 
 if __name__ == "__main__":

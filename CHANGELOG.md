@@ -1,3 +1,9 @@
+## 2026-12-27: X11 native shell: window-open states
+- `bridge/shell-x11`: `MSG_WINDOW_MODE`'s `WO_*` field now sets EWMH `_NET_WM_STATE` (maximized/fullscreen) before the window is mapped; `WO_AUTO` maximizes on x86 or with an XInput2 touchscreen and leaves dialogs floating; game mode opens fullscreen.
+- Watches `_NET_WM_STATE` property changes from the WM: a desktop leaving fullscreen (or F11) clears `keep_fullscreen`, so the app's own immersive mode works afterwards; maximized state and restore follow the WM.
+- Sends the initial EWMH state both before the map (KWin) and right after (mwm only manages mapped clients); mwm has no maximize state (it tiles windows) but honours fullscreen.
+- Checked: `tests/x11/native.py` with the new `tests/x11/wmspy.c` (normal/auto/dialog/maximized/fullscreen, keep_fullscreen, F11, desktop leave, game mode), and a fullscreen window on the live mwm session.
+
 ## 2026-12-27: X11 native shell: app drags out, desktop-drag hover, real INCR
 - Native X11 shell (`bridge/shell-x11`): app -> desktop drags (`MSG_DRAG_ICON`/`MSG_DRAG_OUT`) are XDND sources with text, HTML, image, copied files (`text/uri-list`) and a drag shadow shown as an input-transparent override-redirect icon window under the pointer (`dragicon_x11.c`, `dnd.c`); XdndEnter/Position/Status/Drop/Finished and leaving a target (`XdndLeave`) work.
 - Desktop XDND drags over app windows now send `MSG_DRAG` hover updates in the app's pixels (MIME type, `over=0` on leave/drop) before `MSG_DROP`.

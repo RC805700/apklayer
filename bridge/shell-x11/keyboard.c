@@ -304,7 +304,7 @@ static void kb_dispatch(struct window *w, uint32_t evdev, uint16_t state, int do
 {
     last_core_state = state;
     if (evdev == 87 /* KEY_F11 */ && w) {  /* the desktop's fullscreen key: the window, not the app */
-        if (down) window_set_fullscreen(w, !w->fullscreen);
+        if (down) { w->keep_fullscreen = 0; window_set_fullscreen(w, !w->fullscreen); }
         return;
     }
     if (keymap_key(w, (int)evdev, down)) return;  /* a mapped key is a finger, not a key */
