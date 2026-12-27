@@ -1,3 +1,7 @@
+## 2026-12-27: X11 live GPU check: SGSR 1 and frame generation
+- `tests/x11/gpu-filter.py --use-display` runs the native X11 shell on the owner's Xorg/mwm session with real GBM buffers: MSG_PREPARE builds the pass ahead and the window adopts it; SGSR 1 filters 200x150 -> 320x240 through DRI3/Present with buffers released; frame generation runs at least x2, evenly paced and drawn ahead with output slots released. Three consecutive runs passed; `tests/x11/gralloc-frame.py --use-display` also passes.
+- `tests/x11/gbm-frame.c` rotates four buffer indices in DMABUF_FRAME mode so frame generation has distinct app frames to hold and release (reusing one index held it).
+
 ## 2026-12-27: X11 native shell: render filter prepared ahead
 - `sharpen_win_ahead` (`MSG_PREPARE`) is implemented on X11: `sharpen_ahead.c` builds the pass and frame generation on the worker using the compositor's render node (`APKLAYER_COMPOSITOR_GPU`, else the first `/dev/dri/renderD*`), `sharpen_main_wake` wakes the main loop for its first GL context, `sharpen_ahead_tick` runs each turn, and `sharpen_win_import` adopts the prepared instance.
 - Checked: `tests/x11/native.py` (MSG_PREPARE with neural off/on, ahead build done), and live on Xorg/mwm with `tests/x11/gbm-frame.c filter` after MSG_PREPARE (prepared instance adopted, 30 filtered frames through DRI3/Present, buffers released).

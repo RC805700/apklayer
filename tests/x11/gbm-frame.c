@@ -140,7 +140,7 @@ int main(int argc, char **argv)
             if (send_frame(MSG_GRALLOC_FRAME, g, 13 + g[8], first ? fd : -1) < 0) { fprintf(stderr, "gralloc frame send failed\n"); return 1; }
         } else {
             int32_t m[21] = { 0 };
-            m[0] = 1; m[1] = 0; m[2] = 0x34325258; m[3] = BW; m[4] = BH; m[5] = 1;
+            m[0] = 1; m[1] = round % 4; m[2] = 0x34325258; m[3] = BW; m[4] = BH; m[5] = 1;
             m[6] = (int32_t)(mod & 0xffffffff); m[7] = (int32_t)(mod >> 32);
             m[8] = (int32_t)stride; m[12] = (int32_t)offset;
             m[16] = 0; m[17] = 0; m[18] = BW; m[19] = BH; m[20] = flags;
