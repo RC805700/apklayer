@@ -22,6 +22,7 @@ public final class HostShadowProvider implements ShadowProvider {
                 Map.entry("android.inputmethodservice.InputMethodService", ShadowHostInputMethodService.class.getName()),  // the keyboard's window (HostImeWindow)
                 Map.entry("android.view.autofill.AutofillManager", ShadowHostAutofillManager.class.getName()),  // the session calls reach the hub (HostAutofill)
                 Map.entry("android.app.ApplicationPackageManager", ShadowHostPackageManager.class.getName()),
+                Map.entry("android.content.pm.SigningInfo", ShadowHostSigningInfo.class.getName()),
                 Map.entry("android.content.pm.PackageInstaller", ShadowHostPackageInstaller.class.getName()),  // sessions go to the hub's installer
                 Map.entry("android.content.pm.PackageInstaller.Session", ShadowHostPackageInstaller.Session.class.getName()),
                 Map.entry("android.net.ConnectivityManager", ShadowHostConnectivityManager.class.getName()),

@@ -1,6 +1,7 @@
-## 2026-12-27: Droid-ify APK validation on the host JDK
-- Droid-ify's "Update" stayed at 9.5 MB / 9.5 MB: `ReleaseFileValidator.validate` -> `PackageManager.getPackageArchiveInfo` crashed with `IllegalAccessError: failed to access class java.nio.DirectByteBuffer` from `android.util.apk.MemoryMappedFileDataSource` (AOSP constructs the package-private JDK class from another package; `--add-opens` does not fix bytecode access).
-- Added `runtime/patches/android/util/apk/MemoryMappedFileDataSource.java`, reading the same bytes through the descriptor into a heap `ByteBuffer`, and put it into `framework-patched.jar` so the instrumented framework jar carries it. Live: Update all now validates and downloads without FATAL.
+## 2026-12-27: Droid-ify APK validation and install on the host JDK
+- Droid-ify's "Update" downloaded the APK (byte-exact sha256) and then showed nothing, or died with `IllegalAccessError: failed to access class java.nio.DirectByteBuffer` from `android.util.apk.MemoryMappedFileDataSource`.
+- Two host-runtime faults: AOSP's `MemoryMappedFileDataSource` constructs the package-private JDK `java.nio.DirectByteBuffer` from another package (illegal bytecode access, not fixable with `--add-opens`), and Robolectric's `ShadowSigningInfo.getApkContentsSigners()` returns its unset `signatures` field for real `SigningInfo` objects, so apps reading `PackageInfo.signingInfo` saw no cert and Droid-ify reported "Invalid signature" even for valid APKs.
+- Added `runtime/patches/android/util/apk/MemoryMappedFileDataSource.java` (reads through `Os.pread`, in `framework-patched.jar`) and `ShadowHostSigningInfo` (delegates to the real `SigningDetails` when present). Live: Droid-ify 0.7.9 (790) downloaded, validated, asked for confirmation, and installed (`install status 0`).
 
 ## 2026-12-27: local prebuilts brought level with runtime 0.5.28
 - The local `apklayer-prebuilts` checkout moved from 0599739 (0.5.21 libraries, six stale x86_64 libs against the merged lock) to the upstream pin 48590d32 that `nix/prebuilts.nix` already named; old checkout kept at `tmp/opencode/apklayer-prebuilts-0599739`.
