@@ -20,7 +20,7 @@ int output_refresh_mhz = 60000, output_w, output_h, output_mm_w, output_mm_h, ou
 int debug_input;
 void *text_mgr;   /* no zwp_text_input_v3 on X11 */
 int have_dri3, have_present, have_shm, have_randr;
-uint8_t dri3_base, present_base, present_opcode, randr_base;
+uint8_t dri3_base, present_base, present_opcode, randr_base, shm_base;
 
 xcb_atom_t atom_wm_protocols, atom_wm_delete, atom_wm_name, atom_net_wm_name, atom_utf8,
            atom_net_wm_state, atom_net_wm_state_fullscreen, atom_net_wm_state_max_v,
@@ -69,7 +69,7 @@ static void init_extensions(void)
     have_present = r && r->present;
     present_base = r ? r->first_event : 0;
     present_opcode = r ? r->major_opcode : 0;
-    r = xcb_get_extension_data(xc, exts[2]); have_shm = r && r->present;
+    r = xcb_get_extension_data(xc, exts[2]); have_shm = r && r->present; shm_base = r ? r->first_event : 0;
     r = xcb_get_extension_data(xc, exts[3]); have_randr = r && r->present; randr_base = r ? r->first_event : 0;
 }
 
@@ -356,6 +356,8 @@ int main(int argc, char **argv)
                     } else if (xi2_opcode && ge->extension == xi2_opcode) {
                         xi2_events(ev, ge->event_type);   /* touch, pen, captured mouse (xi2.c) */
                     }
+                } else if (have_shm && shm_base && t == shm_base + XCB_SHM_COMPLETION) {
+                    shm_complete(((xcb_shm_completion_event_t *)ev)->shmseg);
                 } else if (kb_event(t, ev)) {
                     /* XKB state or keymap changed (keyboard.c) */
                 } else if (have_randr && randr_base && t == randr_base + XCB_RANDR_SCREEN_CHANGE_NOTIFY) {

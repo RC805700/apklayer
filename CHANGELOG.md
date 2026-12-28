@@ -1,3 +1,7 @@
+## 2026-12-28: X11 shell: MIT-SHM for CPU-presented frames
+- `bridge/shell-x11/present.c`: `copy_dmabuf` (Xvfb/no-DRI3 fallback) and `shm_show` now present through a 3-segment reusable MIT-SHM pool (`shmget`/`shmat` + `xcb_shm_attach_checked`, `IPC_RMID` immediately, `xcb_shm_put_image` with `send_event=1`) instead of `malloc`ing a full frame and pushing it over the X11 socket with core `PutImage`. `main.c` tracks `shm_base` and clears a segment's busy flag on `XCB_SHM_COMPLETION`; if all segments are busy or SHM is unavailable, the old core `PutImage` path remains.
+- Checked with the private-Xvfb tests `tests/x11/native.py` and `gralloc-frame.py` (120000-byte SHM segment attached and used, no display-server launches).
+
 ## 2026-12-27: X11 shell: cache DRI3 pixmaps, drop the per-frame round-trip
 - `bridge/shell-x11/present.c`: `import_dri3` now uses the unchecked `xcb_dri3_pixmap_from_buffers` void request (no blocking `xcb_request_check` per frame), with async refusals handled by `present_import_error` from `main.c`'s X error dispatch (forgets the slot and releases the app's buffer).
 - App dmabuf/gralloc imports now cache one X pixmap per buffer index and only re-import when fds arrive (`nfds > 0`, first frame of a slot or after a size change), as `bridge/shell/dmabuf.c` does for `wl_buffer`s. On a size change the other slots' pixmaps are freed and their buffers released; `sharpen_win_import` runs only on import; `getenv` in the frame path replaced with `debug_input`.

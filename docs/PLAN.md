@@ -12,7 +12,6 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - A background start (boot receiver, job) at the moment an app's window starts gives the app a second main process.
 
 ## Performance backlog (2026-12-27)
-- X11 CPU presentation: `present.c:copy_dmabuf` and `shm_show` malloc a full frame and send it over the X11 socket with `xcb_image_put` (`have_shm` is probed, `w->shm_seg` unused); upstream Mesa WSI/Pixelflow reuse one MIT-SHM `memfd` + `xcb_shm_put_image` segment (~2-2.5x faster, no per-frame malloc).
 - X11 damage: `present.c:140` drops damage and passes `XCB_NONE` for Present's valid/update areas; picom passes an XFixes region so the compositor only recomposes damaged rects.
 - `sharpen.c`: `LOCKED` unbinds/rebinds the EGL context on every public call even on one thread; `glGetUniformLocation` is called 4x per frame instead of cached at program build.
 - `bridge/shell-x11/input.c`: no pointer coalescing (`MotionNotify` sends `MSG_INPUT` each); `bridge/shell/pointer.c` already has `APKLAYER_POINTER_COALESCE` for Wayland.

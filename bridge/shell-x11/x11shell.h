@@ -213,6 +213,8 @@ void read_ui_scale(void);
 extern int debug_input;
 extern void *text_mgr;              /* no text-input-v3 on X11: always NULL in this backend */
 extern int have_dri3, have_present, have_shm, have_randr;
+extern uint8_t shm_base;
+void shm_complete(xcb_shm_seg_t seg);
 extern uint8_t dri3_base, present_base, present_opcode;
 extern xcb_atom_t atom_wm_protocols, atom_wm_delete, atom_wm_name, atom_net_wm_name, atom_utf8,
                  atom_net_wm_state, atom_net_wm_state_fullscreen, atom_net_wm_state_max_v,

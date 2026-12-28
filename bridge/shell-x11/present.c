@@ -8,7 +8,9 @@
 #include "x11shell.h"
 #include <xcb/dri3.h>
 #include <xcb/present.h>
+#include <xcb/shm.h>
 #include <xcb/xcb_image.h>
+#include <sys/shm.h>
 
 #define DRM_FORMAT_XRGB8888 0x34325258u
 #define DRM_FORMAT_ARGB8888 0x34325241u
@@ -55,6 +57,61 @@ static xcb_pixmap_t blank_pixmap(struct window *w, int width, int height)
     xcb_pixmap_t p = xcb_generate_id(xc);
     xcb_create_pixmap(xc, 24, p, w->xwin, width, height);
     return p;
+}
+
+/* MIT-SHM pool for CPU-presented pictures (copy_dmabuf on Xvfb, shm_show splash/initial frames).
+ * Upstream X11 presenters (Mesa WSI, Pixelflow) reuse attached segments instead of sending every
+ * frame over the X11 socket with core PutImage: ~2-2.5x faster and no per-frame malloc of a full
+ * frame. Three segments let the server still read one while we fill the next; a ShmCompletion event
+ * clears busy. If all are busy (rare), the caller falls back to xcb_image_put. */
+#define SHM_POOL 3
+struct shm_seg {
+    xcb_shm_seg_t id;
+    void *addr;
+    size_t size;
+    int busy;
+};
+static struct shm_seg shm[SHM_POOL];
+static int shm_ready = -1;
+
+static int shm_attach(struct shm_seg *s, size_t size)
+{
+    if (s->id) { xcb_shm_detach(xc, s->id); shmdt(s->addr); s->id = 0; s->addr = NULL; s->size = 0; }
+    int id = shmget(IPC_PRIVATE, size, IPC_CREAT | 0600);
+    if (id < 0) return -1;
+    void *addr = shmat(id, NULL, 0);
+    if (addr == (void *)-1) { shmctl(id, IPC_RMID, NULL); return -1; }
+    xcb_shm_seg_t seg = xcb_generate_id(xc);
+    xcb_generic_error_t *e = xcb_request_check(xc, xcb_shm_attach_checked(xc, seg, (uint32_t)id, 0));
+    shmctl(id, IPC_RMID, NULL);   /* both sides keep their attachment; the segment goes when both detach */
+    if (e) { if (debug_input) fprintf(stderr, "[x11-shell] ShmAttach refused: error %u\n", e->error_code); free(e); shmdt(addr); return -1; }
+    s->id = seg; s->addr = addr; s->size = size; s->busy = 0;
+    if (debug_input) fprintf(stderr, "[x11-shell] dmabuf/gralloc SHM segment %zu bytes attached\n", size);
+    return 0;
+}
+
+/* Copy `bytes` of packed 24/32-bit pixels into a free segment and ShmPutImage them onto drawable.
+ * 1: sent through shared memory, 0: caller should use core PutImage. */
+static int shm_put_pixels(xcb_drawable_t drawable, const uint8_t *data, size_t bytes, uint16_t w, uint16_t h)
+{
+    if (!have_shm || shm_ready == 0 || bytes > (1u << 28)) return 0;
+    struct shm_seg *s = NULL;
+    for (int i = 0; i < SHM_POOL; i++) if (!shm[i].busy && shm[i].size >= bytes) { s = &shm[i]; break; }
+    if (!s) {
+        for (int i = 0; i < SHM_POOL; i++) if (!shm[i].busy) { s = &shm[i]; break; }
+        if (!s) return 0;
+        if (s->size < bytes && shm_attach(s, bytes) < 0) { shm_ready = 0; return 0; }
+    }
+    memcpy(s->addr, data, bytes);
+    xcb_shm_put_image(xc, drawable, get_gc(), w, h, 0, 0, w, h, 0, 0, 24,
+                      XCB_IMAGE_FORMAT_Z_PIXMAP, 1, s->id, 0);
+    s->busy = 1;
+    return 1;
+}
+
+void shm_complete(xcb_shm_seg_t seg)
+{
+    for (int i = 0; i < SHM_POOL; i++) if (shm[i].id == seg) shm[i].busy = 0;
 }
 
 static void record(uint32_t serial, struct window *w, int buf, int slot, int release_msg, xcb_pixmap_t pixmap)
@@ -271,11 +328,13 @@ static xcb_pixmap_t copy_dmabuf(struct window *w, const int32_t *m, const int *f
     munmap(src, mapped);
     xcb_pixmap_t p = xcb_generate_id(xc);
     xcb_create_pixmap(xc, 24, p, w->xwin, wpx, h);
-    xcb_image_t *img = xcb_image_create(wpx, h, XCB_IMAGE_FORMAT_Z_PIXMAP, 32, 24, 32, 32,
-        XCB_IMAGE_ORDER_LSB_FIRST, XCB_IMAGE_ORDER_LSB_FIRST, NULL, 0, dst);
-    if (img) {
-        xcb_image_put(xc, p, get_gc(), img, 0, 0, 0);
-        xcb_image_destroy(img);   /* does not free dst: base was NULL, data was dst */
+    if (!shm_put_pixels(p, dst, bytes, (uint16_t)wpx, (uint16_t)h)) {
+        xcb_image_t *img = xcb_image_create(wpx, h, XCB_IMAGE_FORMAT_Z_PIXMAP, 32, 24, 32, 32,
+            XCB_IMAGE_ORDER_LSB_FIRST, XCB_IMAGE_ORDER_LSB_FIRST, NULL, 0, dst);
+        if (img) {
+            xcb_image_put(xc, p, get_gc(), img, 0, 0, 0);
+            xcb_image_destroy(img);   /* does not free dst: base was NULL, data was dst */
+        }
     }
     free(dst);
     return p;
@@ -397,11 +456,14 @@ static void shm_show(struct window *w, int buf, int release, const int32_t *dama
     size_t bytes = (size_t)w->map_w * w->map_h * 4;
     if (!bytes || (size_t)buf * bytes + bytes > w->map_len) return;
     xcb_pixmap_t p = blank_pixmap(w, w->map_w, w->map_h);
-    xcb_image_t *img = xcb_image_create(w->map_w, w->map_h, XCB_IMAGE_FORMAT_Z_PIXMAP, 32, 24, 32, 32,
-        XCB_IMAGE_ORDER_LSB_FIRST, XCB_IMAGE_ORDER_LSB_FIRST, NULL, 0, (uint8_t *)w->map + (size_t)buf * bytes);
-    if (img) {
-        xcb_image_put(xc, p, get_gc(), img, 0, 0, 0);
-        xcb_image_destroy(img);
+    const uint8_t *src = (const uint8_t *)w->map + (size_t)buf * bytes;
+    if (!shm_put_pixels(p, src, bytes, (uint16_t)w->map_w, (uint16_t)w->map_h)) {
+        xcb_image_t *img = xcb_image_create(w->map_w, w->map_h, XCB_IMAGE_FORMAT_Z_PIXMAP, 32, 24, 32, 32,
+            XCB_IMAGE_ORDER_LSB_FIRST, XCB_IMAGE_ORDER_LSB_FIRST, NULL, 0, (uint8_t *)src);
+        if (img) {
+            xcb_image_put(xc, p, get_gc(), img, 0, 0, 0);
+            xcb_image_destroy(img);
+        }
     }
     present_pixmap(w, p, w->map_w, w->map_h, buf, 1, release ? MSG_RELEASE : 0, damage);
 }
