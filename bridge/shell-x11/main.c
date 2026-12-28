@@ -322,6 +322,7 @@ int main(int argc, char **argv)
             pfd[n++] = (struct pollfd){ .fd = clients[i].fd, .events = (short)(POLLIN | (clients[i].pend_len ? POLLOUT : 0)) };
         }
         int timeout = vsync_timeout();
+        { int mt = pointer_motion_timeout(); if (mt >= 0 && (timeout < 0 || mt < timeout)) timeout = mt; }
         { int kt = keymap_timeout(); if (kt >= 0 && (timeout < 0 || kt < timeout)) timeout = kt; }   /* timed fingers of the key mapping */
         { int st = sharpen_win_timeout(); if (st >= 0 && (timeout < 0 || st < timeout)) timeout = st; }  /* the render filter's helper */
         for (int i = 0; i < MAX_WINDOWS; i++) if (windows[i].client) {  /* frame generation's next wake and idle memory release */
@@ -396,6 +397,7 @@ int main(int argc, char **argv)
         ime_dispatch(pfd + 2 + CLIPBOARD_FDS);
         gamepad_dispatch(pfd + 2 + CLIPBOARD_FDS + IME_FDS);
         keymap_tick();
+        pointer_motion_due();
         sharpen_win_poll();   /* the filter's helper thread and fences */
         framecb_fire();       /* frame generation's refresh callbacks */
         vsync_due();

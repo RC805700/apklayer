@@ -981,9 +981,16 @@ static int render_impl(struct sharpen *s, int buf, int ow, int oh, float sharpne
         glActiveTexture(GL_TEXTURE0);
         GLuint fp = sh_fast_bind(s, buf);
         glUseProgram(fp);
-        glUniform1i(glGetUniformLocation(fp, "tex"), 0);
-        glUniform2f(glGetUniformLocation(fp, "src"), (float)iw, (float)ih);
-        glUniform1f(glGetUniformLocation(fp, "sharp"), sh_sgsr_sharpness(sharpness));
+        if (s->uniform_prog != fp) {  /* one driver lookup per program instead of three per filtered frame */
+            s->uniform_prog = fp;
+            s->u_tex = glGetUniformLocation(fp, "tex");
+            s->u_src = glGetUniformLocation(fp, "src");
+            s->u_scl = glGetUniformLocation(fp, "scl");
+            s->u_sharp = glGetUniformLocation(fp, "sharp");
+        }
+        glUniform1i(s->u_tex, 0);
+        glUniform2f(s->u_src, (float)iw, (float)ih);
+        glUniform1f(s->u_sharp, sh_sgsr_sharpness(sharpness));
         glBindBuffer(GL_ARRAY_BUFFER, s->vbo);
         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
         glDrawArrays(GL_TRIANGLES, 0, 3);

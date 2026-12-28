@@ -20,9 +20,60 @@ struct window *pointer_drag_origin(struct client *c)
 
 void pointer_drag_taken(void) { press_win = NULL; }
 
+/* Pointer motion coalescing (apklayer patch, as bridge/shell/pointer.c): a 1000 Hz mouse
+ * generates far more MSG_INPUTs than the display's refresh. The first motion after a pause goes
+ * at once; subsequent ones within one display frame wait, and only the newest is sent. Buttons,
+ * wheel, leave and keys flush first so their order after the motion is kept.
+ * APKLAYER_POINTER_COALESCE=0: every motion as before. */
+static struct { struct window *w; int32_t type; int x, y, pending; long long last_us; } mot;
+
+static long long mono_us(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
+static long long motion_interval_us(void)
+{
+    int mhz = output_refresh_mhz > 0 ? output_refresh_mhz : 60000;
+    long long us = 1000000000LL / mhz;
+    return us < 4000 ? 4000 : us;
+}
+
+void pointer_motion_flush(void)
+{
+    if (!mot.pending) return;
+    mot.pending = 0;
+    mot.last_us = mono_us();
+    send_input(mot.w, mot.type, mot.x, mot.y);
+}
+
+static void motion_queue(struct window *w, int32_t type, int x, int y)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("APKLAYER_POINTER_COALESCE"); on = !(e && !strcmp(e, "0")); }
+    if (mot.pending && (mot.w != w || mot.type != type)) pointer_motion_flush();
+    mot.w = w; mot.type = type; mot.x = x; mot.y = y; mot.pending = 1;
+    if (!on || mono_us() - mot.last_us >= motion_interval_us()) pointer_motion_flush();
+}
+
+int pointer_motion_timeout(void)
+{
+    if (!mot.pending) return -1;
+    long long left = mot.last_us + motion_interval_us() - mono_us();
+    return left <= 0 ? 0 : (int)((left + 999) / 1000);
+}
+
+void pointer_motion_due(void)
+{
+    if (mot.pending && mono_us() - mot.last_us >= motion_interval_us()) pointer_motion_flush();
+}
+
 void pointer_forget_window(struct window *w)
 {
     if (press_win == w) press_win = NULL;
+    if (mot.w == w) mot.pending = 0, mot.w = NULL;
 }
 
 /* EWMH _NET_WM_MOVERESIZE: the window manager moves or resizes the window (edges, Alt+drag). */
@@ -118,6 +169,7 @@ void input_init(void)
 void input_events(xcb_generic_event_t *ev)
 {
     uint8_t type = ev->response_type & 0x7f;
+    if (type != XCB_MOTION_NOTIFY) pointer_motion_flush();  /* keep button/key/wheel order after any queued motion */
     /* An app drag is out on the desktop: the shell owns the held pointer (XDND source, dnd.c). */
     if (dnd_source_active()) {
         if (type == XCB_MOTION_NOTIFY) {
@@ -163,7 +215,7 @@ void input_events(xcb_generic_event_t *ev)
             window_input_logical(w, e->event_x, e->event_y, &lx, &ly);
             if (keymap_pointer(w, lx, ly)) return;  /* an editor drag of a mark (keymap.c) */
             cursor_for(w, e->event_x, e->event_y);
-            send_input(w, (e->state & (1u << 8)) ? EV_MOVE : EV_HOVER, lx, ly);
+            motion_queue(w, (e->state & (1u << 8)) ? EV_MOVE : EV_HOVER, lx, ly);
         }
     } else if (type == XCB_ENTER_NOTIFY) {
         xcb_enter_notify_event_t *e = (void *)ev;

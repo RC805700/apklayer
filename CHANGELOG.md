@@ -1,3 +1,7 @@
+## 2026-12-28: X11 pointer coalescing and SGSR 1 uniform cache
+- `bridge/shell-x11/input.c`: pointer motion now coalesces like `bridge/shell/pointer.c` (first motion after a pause goes at once, later ones within one display frame wait and only the newest is sent; flush before buttons/keys/wheel/leave to preserve event order). `main.c` includes `pointer_motion_timeout` in its poll timeout and calls `pointer_motion_due` each turn. `APKLAYER_POINTER_COALESCE=0` restores per-event sending.
+- `bridge/shell/sharpen.c`: SGSR 1's `tex`/`src`/`scl`/`sharp` uniform locations are cached per program on `struct sharpen` instead of three `glGetUniformLocation` driver lookups every filtered frame. The `LOCKED` context unbind stays (the neural render thread shares the instance).
+
 ## 2026-12-28: X11 shell: forward damage to Present
 - `bridge/shell-x11/present.c`: `present_pixmap` no longer discards damage (`(void)damage`); a cached per-window XFixes region (`w->damage_region`, created/updated with `xcb_xfixes_create_region`/`set_region`, destroyed with `xcb_xfixes_destroy_region` in `window.c`) is passed as Present's `update_area`, so the compositor recomposes only the damaged rect instead of the whole window. Full damage (or a letterboxed/scaled pixmap) still presents with `XCB_NONE`.
 - Checked with private-Xvfb `tests/x11/native.py` and `gralloc-frame.py`.

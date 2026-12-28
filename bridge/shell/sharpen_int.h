@@ -98,6 +98,7 @@ struct sharpen {
     double nn_busy, nn_t0;                        /* ms spent in neural frames since nn_t0 (ms, CLOCK_MONOTONIC): the duty-cycle guard */                        /* sharpen_set_neural; the network is made at the first frame that wants it */
     struct nn *nn;                                /* the neural upscale pass (sharpen_nn.c), NULL unless APKLAYER_SHARPEN_NN=1 and ES 3.1 compute and the weights are there */
     GLuint fast_prog;                             /* FS_FAST (sharpen_fast.h): SGSR 1, one pass (apklayer patch) */
+    GLuint uniform_prog; GLint u_tex, u_src, u_scl, u_sharp;  /* cached SGSR 1 uniform locations, per program */
     int aa_off, aa_smaa;                          /* APKLAYER_SHARPEN_AA=off|smaa: test knobs (no anti-aliasing; SMAA ultra where CMAA2 would run), not settings */
     int fp32;                                     /* RCAS in highp: APKLAYER_SHARPEN_FP16=0 (A/B) */
     struct slot out[SLOTS];

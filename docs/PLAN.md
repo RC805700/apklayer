@@ -12,8 +12,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - A background start (boot receiver, job) at the moment an app's window starts gives the app a second main process.
 
 ## Performance backlog (2026-12-27)
-- `sharpen.c`: `LOCKED` unbinds/rebinds the EGL context on every public call even on one thread; `glGetUniformLocation` is called 4x per frame instead of cached at program build.
-- `bridge/shell-x11/input.c`: no pointer coalescing (`MotionNotify` sends `MSG_INPUT` each); `bridge/shell/pointer.c` already has `APKLAYER_POINTER_COALESCE` for Wayland.
+- `sharpen.c`: `LOCKED` unbinds/rebinds the EGL context on every public call even on one thread (kept: multi-threaded neural path needs the unbind for correctness).
 - `ShellClient.java`: `readLoop` allocates a `ByteBuffer` per shell message and `send` per vsync/input; reuse direct buffers.
 - `readback.c:553`, `map.c:153`: full-frame `malloc` per CPU lock; reuse cached scratch buffers (uploads already do).
 
