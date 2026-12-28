@@ -10,6 +10,7 @@
 #include <math.h>
 #include <xcb/xcb_icccm.h>
 #include <xcb/present.h>
+#include <xcb/xfixes.h>
 
 struct window *window_find(struct client *c, int id)
 {
@@ -492,6 +493,7 @@ void window_destroy(struct window *w)
     sharpen_win_destroy(w);   /* its helper threads and slots before the buffers they read */
     for (int i = 0; i < DBUF_MAX; i++)
         if (w->dbufs[i].pixmap) xcb_free_pixmap(xc, w->dbufs[i].pixmap);
+    if (w->damage_region) xcb_xfixes_destroy_region(xc, w->damage_region);
     nav_destroy(w);
     if (w->map) munmap(w->map, w->map_len);
     if (w->shm_fd >= 0) close(w->shm_fd);

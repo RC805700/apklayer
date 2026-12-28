@@ -23,6 +23,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <xcb/xcb.h>
+#include <xcb/xfixes.h>
 #include <xcb/xcb_image.h>
 #include <cairo.h>
 
@@ -165,6 +166,7 @@ struct window {
     xcb_window_t xwin;
     uint32_t present_eid;       /* Present needs its own XID, separate from the window */
     xcb_pixmap_t last_pixmap;
+    xcb_xfixes_region_t damage_region;  /* cached Present update_area region */
     struct dbuf dbufs[DBUF_MAX];
     /* shm frames from WINDOW_CREATE */
     char *map;

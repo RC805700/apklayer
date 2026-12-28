@@ -1,3 +1,7 @@
+## 2026-12-28: X11 shell: forward damage to Present
+- `bridge/shell-x11/present.c`: `present_pixmap` no longer discards damage (`(void)damage`); a cached per-window XFixes region (`w->damage_region`, created/updated with `xcb_xfixes_create_region`/`set_region`, destroyed with `xcb_xfixes_destroy_region` in `window.c`) is passed as Present's `update_area`, so the compositor recomposes only the damaged rect instead of the whole window. Full damage (or a letterboxed/scaled pixmap) still presents with `XCB_NONE`.
+- Checked with private-Xvfb `tests/x11/native.py` and `gralloc-frame.py`.
+
 ## 2026-12-28: X11 shell: MIT-SHM for CPU-presented frames
 - `bridge/shell-x11/present.c`: `copy_dmabuf` (Xvfb/no-DRI3 fallback) and `shm_show` now present through a 3-segment reusable MIT-SHM pool (`shmget`/`shmat` + `xcb_shm_attach_checked`, `IPC_RMID` immediately, `xcb_shm_put_image` with `send_event=1`) instead of `malloc`ing a full frame and pushing it over the X11 socket with core `PutImage`. `main.c` tracks `shm_base` and clears a segment's busy flag on `XCB_SHM_COMPLETION`; if all segments are busy or SHM is unavailable, the old core `PutImage` path remains.
 - Checked with the private-Xvfb tests `tests/x11/native.py` and `gralloc-frame.py` (120000-byte SHM segment attached and used, no display-server launches).

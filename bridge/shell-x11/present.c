@@ -9,6 +9,7 @@
 #include <xcb/dri3.h>
 #include <xcb/present.h>
 #include <xcb/shm.h>
+#include <xcb/xfixes.h>
 #include <xcb/xcb_image.h>
 #include <sys/shm.h>
 
@@ -192,16 +193,37 @@ static xcb_pixmap_t fit_pixmap(struct window *w, xcb_pixmap_t pixmap, int bw, in
  * Present scales the pixmap to the window, so a buffer of another size than the window (drawn
  * before the app took a resize) would show stretched: it is copied unscaled onto black instead,
  * clipped by the window, as a Wayland surface larger or smaller than its window is. */
+/* Present's update_area: an XFixes region cached per window, so the compositor only recomposes
+ * the damaged rect instead of the whole window (XPresentPixmap/picom). 0 = full window. */
+static xcb_xfixes_region_t present_damage(struct window *w, const int32_t *damage, int cw, int ch)
+{
+    if (!damage || damage[2] <= 0 || damage[3] <= 0 || damage[2] >= cw || damage[3] >= ch) return XCB_NONE;
+    int16_t x = (int16_t)damage[0], y = (int16_t)damage[1];
+    uint16_t rw = (uint16_t)damage[2], rh = (uint16_t)damage[3];
+    if (x < 0) { rw = (uint16_t)((int)rw + x); x = 0; }
+    if (y < 0) { rh = (uint16_t)((int)rh + y); y = 0; }
+    if (x + rw > cw) rw = (uint16_t)(cw - x);
+    if (y + rh > ch) rh = (uint16_t)(ch - y);
+    if (!rw || !rh) return XCB_NONE;
+    xcb_rectangle_t rect = { x, y, rw, rh };
+    if (!w->damage_region) {
+        w->damage_region = xcb_generate_id(xc);
+        xcb_xfixes_create_region(xc, w->damage_region, 1, &rect);
+    } else xcb_xfixes_set_region(xc, w->damage_region, 1, &rect);
+    return w->damage_region;
+}
+
 static void present_pixmap(struct window *w, xcb_pixmap_t pixmap, int bw, int bh, int buf, int temporary, int release_msg, const int32_t *damage)
 {
-    (void)damage;
     int cw, ch;
     window_pixels(w, &cw, &ch);
     if (!pixmap) {
         if (release_msg) release_app(w, release_msg, buf);
         return;
     }
-    if (bw <= 0 || bh <= 0 || bw != cw || bh != ch) {
+    int same_size = bw == cw && bh == ch;
+    xcb_xfixes_region_t update = same_size ? present_damage(w, damage, cw, ch) : XCB_NONE;
+    if (bw <= 0 || bh <= 0 || !same_size) {
         pixmap = fit_pixmap(w, pixmap, bw, bh, temporary);
         temporary = 1;
     }
@@ -211,7 +233,7 @@ static void present_pixmap(struct window *w, xcb_pixmap_t pixmap, int bw, int bh
     uint32_t serial = serial_next++;
     if (have_present) {
         xcb_present_pixmap(xc, w->xwin, pixmap, serial,
-                           0, 0, 0, 0, XCB_NONE, XCB_NONE, XCB_NONE,
+                           XCB_NONE, update, 0, 0, XCB_NONE, XCB_NONE, XCB_NONE,
                            0, 0, 0, 0, 0, NULL);
         record(serial, w, buf, -1, release_msg, temporary ? pixmap : 0);
     } else {
