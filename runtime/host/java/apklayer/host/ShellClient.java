@@ -38,6 +38,7 @@ final class ShellClient {
     private volatile boolean closed;
     private volatile int refreshMhz;
     private HostVsync vsync;
+    private ByteBuffer sendBuf = buf(64);  // reused under send()'s lock
     private int width, height;
 
     private ShellClient(SocketChannel channel) {
@@ -272,13 +273,15 @@ final class ShellClient {
     }
 
     private void readLoop() {
-        ByteBuffer head = buf(8);
+        ByteBuffer head = buf(8), body = buf(256);
         try {
             while (true) {
                 head.clear();
                 readFully(head);
                 int type = head.getInt(0), len = head.getInt(4);
-                ByteBuffer body = buf(len);
+                if (body.capacity() < len) body = buf(Math.max(len, body.capacity() * 2));
+                body.clear();
+                body.limit(len);
                 readFully(body);
                 if (type == INPUT) {
                     input.add(new int[] {body.getInt(4), body.getInt(8), body.getInt(12), 0});
@@ -374,9 +377,12 @@ final class ShellClient {
 
     private synchronized void send(int type, ByteBuffer payload) throws IOException {
         payload.flip();
-        ByteBuffer msg = buf(8 + payload.remaining()).putInt(type).putInt(payload.remaining()).put(payload);
-        msg.flip();
-        while (msg.hasRemaining()) channel.write(msg);
+        int n = payload.remaining();
+        if (sendBuf.capacity() < 8 + n) sendBuf = buf(Math.max(8 + n, sendBuf.capacity() * 2));
+        sendBuf.clear();
+        sendBuf.putInt(type).putInt(n).put(payload);
+        sendBuf.flip();
+        while (sendBuf.hasRemaining()) channel.write(sendBuf);
     }
 
     private static ByteBuffer buf(int n) {

@@ -12,7 +12,7 @@ Parked: `docs/NOTPLAN.md`, `docs/ART-DEFERRED.md`.
 - A background start (boot receiver, job) at the moment an app's window starts gives the app a second main process.
 
 ## Performance backlog (2026-12-27)
-- `ShellClient.java`: `readLoop` allocates a `ByteBuffer` per shell message and `send` per vsync/input; reuse buffers (compile-checked, reverted until a live app test verifies the shell socket path).
+- `ShellClient.java`: `readLoop` allocates a `ByteBuffer` per shell message and `send` per vsync/input; reuse buffers (installed, awaiting a live-app check).
 - `readback.c:553`, `map.c:153`: full-frame `malloc` per CPU lock; reuse cached scratch buffers (uploads already do; needs per-mapping lifetime/mutex care).
 
 ## Droidian
