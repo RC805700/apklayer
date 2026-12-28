@@ -39,7 +39,6 @@ final class ShellClient {
     private volatile int refreshMhz;
     private HostVsync vsync;
     private ByteBuffer sendBuf = buf(64);  // reused under send()'s lock
-    private static final boolean DBG = System.getenv("APKLAYER_RUNTIME_DEBUG") != null;
     private int width, height;
 
     private ShellClient(SocketChannel channel) {
@@ -284,7 +283,6 @@ final class ShellClient {
                 body.clear();
                 body.limit(len);
                 readFully(body);
-                if (DBG && type != VSYNC) System.out.println("[apklayer-shell] recv type=" + type + " len=" + len + " cap=" + body.capacity());
                 if (type == INPUT) {
                     input.add(new int[] {body.getInt(4), body.getInt(8), body.getInt(12), 0});
                 } else if (type == KEY) {
@@ -384,7 +382,6 @@ final class ShellClient {
         sendBuf.clear();
         sendBuf.putInt(type).putInt(n).put(payload);
         sendBuf.flip();
-        if (DBG && type != VSYNC_REQUEST) System.out.println("[apklayer-shell] send type=" + type + " len=" + n + " cap=" + sendBuf.capacity());
         while (sendBuf.hasRemaining()) channel.write(sendBuf);
     }
 
